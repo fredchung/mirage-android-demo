@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Bounding box corners -->
+    <path
+        android:strokeColor="#22D3EE"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M32,42 L32,32 L42,32 M66,32 L76,32 L76,42 M76,66 L76,76 L66,76 M42,76 L32,76 L32,66" />
+    <!-- Stylised vision lens / iris -->
+    <path
+        android:strokeColor="#34D399"
+        android:strokeWidth="3.5"
+        android:pathData="M54,43 A11,11 0 1,1 53.99,43 Z" />
+    <path
+        android:fillColor="#F59E0B"
+        android:pathData="M54,50 A4,4 0 1,1 53.99,50 Z" />
+</vector>
