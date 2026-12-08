@@ -106,7 +106,8 @@ data class MirageInferenceResult(
     val frameWidth: Int = 0,
     val frameHeight: Int = 0,
     val latencyMs: Long = 0L,
-    val isSimulatedFallback: Boolean = false
+    val isSimulatedFallback: Boolean = false,
+    val totalRecognizedCount: Int = objects.size + textLines.size
 )
 
 /**

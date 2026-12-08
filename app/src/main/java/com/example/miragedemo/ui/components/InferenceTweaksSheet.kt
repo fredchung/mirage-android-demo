@@ -39,13 +39,16 @@ import com.example.miragedemo.model.MirageInputConfig
 import com.example.miragedemo.model.MirageKeywordPreset
 import com.example.miragedemo.model.MirageLanguage
 import com.example.miragedemo.model.MirageMaskFormat
+import com.example.miragedemo.model.MirageSamplingPreset
 import com.example.miragedemo.model.MirageSection
 import com.example.miragedemo.model.MirageTaskPreset
 import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * Interactive Material 3 Bottom Sheet exposing all supported Mirage API input instruction tweaks:
+ * Interactive Material 3 Bottom Sheet exposing:
+ * - Battery & overlay declutter controls: Sampling Rate (`samplingIntervalMs`) &
+ *   Max Recognized Items ranked by Highest Confidence (`topNConfidenceLimit`)
  * - Task presets
  * - Output `sections` (`objects`, `text`, `scene`, `relations`, `regions`, `events`, `reasoning`)
  * - Object `fields` (`bbox`, `score`, `mask`, `description`, `position`, `point`, `count`) & `mask_format`
@@ -87,12 +90,12 @@ fun InferenceTweaksSheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Mirage API Input Overrides",
+                        text = "Mirage Settings & Input Overrides",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = "Mirage uses structured perception controls rather than chat prose.",
+                        text = "Control sampling cadence, Top-N box limit, and Mirage perception options.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -102,10 +105,69 @@ fun InferenceTweaksSheet(
                 }
             }
 
-            // 1. Quick Presets
+            // 1. Sampling Rate & Top-N Highest Confidence Controls
             SectionHeader(
-                title = "1. Quick Profiles",
-                subtitle = "One-tap profiles tuning latency vs. semantic richness"
+                title = "1. Sampling Rate & Top-N Confidence Filter",
+                subtitle = "Reduce overlay clutter and save battery (inference also auto-stops in background or when screen is off)"
+            )
+
+            LabeledSlider(
+                label = "Max Recognized Items (Highest Confidence Top-N)",
+                valueText = "Top ${config.topNConfidenceLimit}",
+                value = config.topNConfidenceLimit.toFloat(),
+                valueRange = MirageInputConfig.MIN_TOP_N.toFloat()..MirageInputConfig.MAX_TOP_N.toFloat(),
+                onValueChange = {
+                    onConfigChange(config.copy(topNConfidenceLimit = it.roundToInt()))
+                }
+            )
+
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(1, 2, 3, 4, 6, 10, 15, 20).forEach { count ->
+                    FilterChip(
+                        selected = config.topNConfidenceLimit == count,
+                        onClick = { onConfigChange(config.copy(topNConfidenceLimit = count)) },
+                        label = { Text("Top $count") }
+                    )
+                }
+            }
+
+            LabeledSlider(
+                label = "Live Sampling Rate / Interval",
+                valueText = config.samplingDetailLabel,
+                value = config.samplingIntervalMs.toFloat(),
+                valueRange = MirageInputConfig.MIN_SAMPLING_MS.toFloat()..MirageInputConfig.MAX_SAMPLING_MS.toFloat(),
+                onValueChange = { rawMs ->
+                    // Snap to clean 250 ms increments
+                    val snapped = ((rawMs / 250f).roundToInt() * 250L)
+                        .coerceIn(MirageInputConfig.MIN_SAMPLING_MS, MirageInputConfig.MAX_SAMPLING_MS)
+                    onConfigChange(config.copy(samplingIntervalMs = snapped))
+                }
+            )
+
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                MirageSamplingPreset.entries.forEach { preset ->
+                    FilterChip(
+                        selected = config.samplingIntervalMs == preset.intervalMs,
+                        onClick = {
+                            onConfigChange(config.copy(samplingIntervalMs = preset.intervalMs))
+                        },
+                        label = { Text(preset.shortLabel) }
+                    )
+                }
+            }
+
+            HorizontalDivider()
+
+            // 2. Quick Presets
+            SectionHeader(
+                title = "2. Quick Profiles",
+                subtitle = "One-tap profiles tuning latency vs. semantic richness (keeps your Top-N & rate)"
             )
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -124,9 +186,9 @@ fun InferenceTweaksSheet(
 
             HorizontalDivider()
 
-            // 2. Language Override
+            // 3. Language Override
             SectionHeader(
-                title = "2. Output Language (language)",
+                title = "3. Output Language (language)",
                 subtitle = "Steers Mirage's 8-layer decoder across 7 supported languages"
             )
             FlowRow(
@@ -151,9 +213,9 @@ fun InferenceTweaksSheet(
 
             HorizontalDivider()
 
-            // 3. Domain Vocabulary Keywords
+            // 4. Domain Vocabulary Keywords
             SectionHeader(
-                title = "3. Vocabulary Bias (keywords)",
+                title = "4. Vocabulary Bias (keywords)",
                 subtitle = "Newline-delimited domain terms passed to cactus_describe to bias object & OCR decoding"
             )
             Row(
@@ -194,9 +256,9 @@ fun InferenceTweaksSheet(
 
             HorizontalDivider()
 
-            // 4. Sections & Fields
+            // 5. Sections & Fields
             SectionHeader(
-                title = "4. Perception Sections (sections)",
+                title = "5. Perception Sections (sections)",
                 subtitle = "Choose which structured record sections Mirage computes in its forward pass"
             )
             FlowRow(
@@ -226,7 +288,7 @@ fun InferenceTweaksSheet(
             }
 
             SectionHeader(
-                title = "5. Object Fields & Segmentation Masks (fields / mask_format)",
+                title = "6. Object Fields & Segmentation Masks (fields / mask_format)",
                 subtitle = "Omit 'Segmentation Mask' during live camera motion for higher FPS"
             )
             FlowRow(
@@ -279,14 +341,14 @@ fun InferenceTweaksSheet(
 
             HorizontalDivider()
 
-            // 6. Thresholds, Budgets, NMS & Threads
+            // 7. Thresholds, Budgets, NMS & Threads
             SectionHeader(
-                title = "6. Thresholds, Budgets & NMS",
-                subtitle = "Fine-tune confidence cutoffs, token limits, box suppression, and CPU threads"
+                title = "7. Minimum Confidence Floor, Budgets & NMS",
+                subtitle = "Fine-tune minimum confidence cutoffs, native proposal pool size, box suppression, and CPU threads"
             )
 
             LabeledSlider(
-                label = "Object Confidence (conf)",
+                label = "Minimum Object Confidence Floor (conf)",
                 valueText = String.format(Locale.US, "%.2f", config.objectConfidence),
                 value = config.objectConfidence,
                 valueRange = 0.05f..0.90f,
@@ -302,7 +364,7 @@ fun InferenceTweaksSheet(
 
             if (MirageSection.TEXT in config.sections) {
                 LabeledSlider(
-                    label = "OCR Text Confidence (text_conf)",
+                    label = "Minimum OCR Text Confidence Floor (text_conf)",
                     valueText = String.format(Locale.US, "%.2f", config.textConfidence),
                     value = config.textConfidence,
                     valueRange = 0.05f..0.90f,
@@ -318,7 +380,7 @@ fun InferenceTweaksSheet(
             }
 
             LabeledSlider(
-                label = "Max Objects Budget (max_objects)",
+                label = "Native Candidate Pool Budget (max_objects)",
                 valueText = config.maxObjects.toString(),
                 value = config.maxObjects.toFloat(),
                 valueRange = 1f..64f,
@@ -421,9 +483,9 @@ fun InferenceTweaksSheet(
 
             HorizontalDivider()
 
-            // 7. Constrained Decision / Structured Form Extraction
+            // 8. Constrained Decision / Structured Form Extraction
             SectionHeader(
-                title = "7. Constrained Decision Schema (options.form / extract)",
+                title = "8. Constrained Decision Schema (options.form / extract)",
                 subtitle = "Runs Mirage's structured choice / bounded-count decision pass with calibrated probabilities"
             )
             FlowRow(
@@ -477,7 +539,7 @@ fun InferenceTweaksSheet(
 
             HorizontalDivider()
 
-            // 8. Live Native C ABI Call Inspector
+            // 9. Live Native C ABI Call Inspector
             SectionHeader(
                 title = "Active cactus_describe(...) Payload",
                 subtitle = "Exact JSON options & parameters dispatched to the 21.6 MB native runtime"
@@ -492,6 +554,12 @@ fun InferenceTweaksSheet(
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                Text(
+                    text = "rate=\"${config.samplingDetailLabel}\"  top_n_confidence=${config.topNConfidenceLimit}",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.secondary
+                )
                 Text(
                     text = "language=\"${config.language.code}\"  keywords=${config.normalizedKeywords()?.replace("\n", " | ")?.let { "\"$it\"" } ?: "null"}",
                     fontFamily = FontFamily.Monospace,

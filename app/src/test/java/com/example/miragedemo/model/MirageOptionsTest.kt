@@ -58,4 +58,27 @@ class MirageOptionsTest {
 
         assertEquals(listOf("mug", "laptop", "phone"), enumValues)
     }
+
+    @Test
+    fun `topN and samplingInterval changes preserve native inputs when candidate pool covers topN`() {
+        val base = MirageInputConfig(
+            samplingIntervalMs = 1000L,
+            topNConfidenceLimit = 4,
+            maxObjects = 20,
+            fields = setOf(MirageField.BBOX) // even if user unchecked SCORE
+        )
+        val tweakedCadence = base.copy(
+            samplingIntervalMs = 2000L,
+            topNConfidenceLimit = 8
+        )
+        assertTrue(base.hasSameNativeInferenceInputs(tweakedCadence))
+
+        // Score is still requested in wire JSON so Top-N confidence ranking always works
+        val wireFields = Json.parseToJsonElement(tweakedCadence.toDescribeOptionsJson())
+            .jsonObject["fields"]!!.jsonArray.map { it.jsonPrimitive.content }
+        assertTrue("score" in wireFields)
+
+        // Changing language or confidence floor triggers native re-inference
+        assertFalse(base.hasSameNativeInferenceInputs(base.copy(language = MirageLanguage.FR)))
+    }
 }

@@ -19,6 +19,7 @@ import com.example.miragedemo.camera.MirageFrameAnalyzer
 import com.example.miragedemo.data.MirageModelRepository
 import com.example.miragedemo.inference.MirageEngine
 import com.example.miragedemo.inference.MirageEngineFactory
+import com.example.miragedemo.inference.MirageResultFilter
 import com.example.miragedemo.model.MirageEngineStatus
 import com.example.miragedemo.model.MirageInferenceResult
 import com.example.miragedemo.model.MirageInputConfig
@@ -43,6 +44,7 @@ data class MirageUiState(
     val engineStatus: MirageEngineStatus = MirageEngineStatus.Idle,
     val inputConfig: MirageInputConfig = MirageInputConfig(),
     val feedMode: FeedSourceMode = FeedSourceMode.LIVE_CAMERA,
+    val isAppVisible: Boolean = true,
     val lensFacing: Int = CameraSelector.LENS_FACING_BACK,
     val latestResult: MirageInferenceResult? = null,
     val displayedStaticBitmap: Bitmap? = null,
@@ -68,13 +70,51 @@ class MirageViewModel(application: Application) : AndroidViewModel(application) 
     private val _uiState = MutableStateFlow(MirageUiState())
     val uiState: StateFlow<MirageUiState> = _uiState.asStateFlow()
 
+    @Volatile
+    private var isUserVisibleVolatile: Boolean = true
+
     // Retains a copy of the most recently analyzed live camera frame so "Freeze" works instantaneously
     @Volatile
     private var lastLiveFrameCopy: Bitmap? = null
+
+    // Retains unfiltered detections from the latest pass so Top-N slider changes apply instantaneously
+    @Volatile
+    private var lastUnfilteredResult: MirageInferenceResult? = null
+
+    private var liveInferenceJob: Job? = null
     private var staticInferenceJob: Job? = null
 
     init {
         initializeEngine()
+    }
+
+    /**
+     * Updates foreground & screen-interactive visibility.
+     * Immediately cancels active/queued inference work when the app enters the background
+     * or the device screen turns off to eliminate battery drain.
+     */
+    fun setAppVisible(visible: Boolean) {
+        val wasVisible = isUserVisibleVolatile
+        isUserVisibleVolatile = visible
+        _uiState.update { state ->
+            state.copy(
+                isAppVisible = visible,
+                isReanalyzingStatic = if (!visible) false else state.isReanalyzingStatic
+            )
+        }
+
+        if (!visible) {
+            liveInferenceJob?.cancel()
+            liveInferenceJob = null
+            staticInferenceJob?.cancel()
+            staticInferenceJob = null
+        } else if (!wasVisible) {
+            // Re-run static analysis only if user loaded a static photo whose pass was interrupted
+            val state = _uiState.value
+            if (state.displayedStaticBitmap != null && state.latestResult == null) {
+                triggerStaticFrameAnalysis(state.displayedStaticBitmap)
+            }
+        }
     }
 
     fun initializeEngine() {
@@ -143,9 +183,10 @@ class MirageViewModel(application: Application) : AndroidViewModel(application) 
                                     )
                                 )
                             }
-                            // If user already picked a photo or demo scene while loading, analyze it immediately
-                            _uiState.value.displayedStaticBitmap?.let { bmp ->
-                                triggerStaticFrameAnalysis(bmp)
+                            if (isUserVisibleVolatile) {
+                                _uiState.value.displayedStaticBitmap?.let { bmp ->
+                                    triggerStaticFrameAnalysis(bmp)
+                                }
                             }
                         }
                     )
@@ -155,47 +196,66 @@ class MirageViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
-     * Invoked by CameraX [MirageFrameAnalyzer] for each non-dropped upright live camera frame.
+     * Invoked by CameraX [MirageFrameAnalyzer] for each non-dropped, rate-throttled upright frame.
      */
     fun onLiveCameraFrame(uprightBitmap: Bitmap, onComplete: () -> Unit) {
         val stateSnapshot = _uiState.value
-        if (stateSnapshot.feedMode != FeedSourceMode.LIVE_CAMERA ||
+        if (!isUserVisibleVolatile ||
+            stateSnapshot.feedMode != FeedSourceMode.LIVE_CAMERA ||
             stateSnapshot.engineStatus !is MirageEngineStatus.Ready
         ) {
-            uprightBitmap.recycle()
+            if (!uprightBitmap.isRecycled) uprightBitmap.recycle()
             onComplete()
             return
         }
 
-        viewModelScope.launch {
+        liveInferenceJob = viewModelScope.launch {
+            var transferredOwnership = false
             try {
-                val result = engine.analyze(uprightBitmap, _uiState.value.inputConfig)
+                val activeConfig = _uiState.value.inputConfig
+                val result = engine.analyze(uprightBitmap, activeConfig)
                 result.fold(
-                    onSuccess = { inferenceResult ->
+                    onSuccess = { unfilteredResult ->
                         // Keep latest frame snapshot for seamless "Freeze Frame" inspection
                         val previous = lastLiveFrameCopy
                         lastLiveFrameCopy = uprightBitmap
-                        if (previous != null && previous !== _uiState.value.displayedStaticBitmap && !previous.isRecycled) {
+                        transferredOwnership = true
+                        if (previous != null &&
+                            previous !== _uiState.value.displayedStaticBitmap &&
+                            !previous.isRecycled
+                        ) {
                             previous.recycle()
                         }
 
-                        if (_uiState.value.feedMode == FeedSourceMode.LIVE_CAMERA) {
+                        if (isUserVisibleVolatile && _uiState.value.feedMode == FeedSourceMode.LIVE_CAMERA) {
+                            lastUnfilteredResult = unfilteredResult
+                            val latestTopN = _uiState.value.inputConfig.topNConfidenceLimit
+                            val filtered = MirageResultFilter.filterTopNByConfidence(
+                                result = unfilteredResult,
+                                topN = latestTopN
+                            )
                             _uiState.update { current ->
+                                val keptSelection = current.selectedObjectInstance?.takeIf { sel ->
+                                    filtered.objects.any { it.instanceIndex == sel }
+                                }
                                 current.copy(
-                                    latestResult = inferenceResult,
+                                    latestResult = filtered,
+                                    selectedObjectInstance = keptSelection,
                                     lastErrorBanner = null
                                 )
                             }
                         }
                     },
                     onFailure = { err ->
-                        uprightBitmap.recycle()
                         _uiState.update { current ->
                             current.copy(lastErrorBanner = err.localizedMessage)
                         }
                     }
                 )
             } finally {
+                if (!transferredOwnership && !uprightBitmap.isRecycled) {
+                    uprightBitmap.recycle()
+                }
                 onComplete()
             }
         }
@@ -257,11 +317,61 @@ class MirageViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun updateInputConfig(newConfig: MirageInputConfig) {
-        _uiState.update { it.copy(inputConfig = newConfig) }
-        // Re-run immediately if user is inspecting a frozen frame or picked photo
-        _uiState.value.displayedStaticBitmap?.let { bmp ->
-            triggerStaticFrameAnalysis(bmp)
+        val oldConfig = _uiState.value.inputConfig
+        val clampedConfig = newConfig.copy(
+            topNConfidenceLimit = newConfig.topNConfidenceLimit.coerceIn(
+                MirageInputConfig.MIN_TOP_N,
+                MirageInputConfig.MAX_TOP_N
+            ),
+            samplingIntervalMs = newConfig.samplingIntervalMs.coerceIn(
+                MirageInputConfig.MIN_SAMPLING_MS,
+                MirageInputConfig.MAX_SAMPLING_MS
+            )
+        )
+
+        val reFiltered = lastUnfilteredResult?.let { unfiltered ->
+            MirageResultFilter.filterTopNByConfidence(
+                result = unfiltered,
+                topN = clampedConfig.topNConfidenceLimit
+            )
         }
+
+        _uiState.update { current ->
+            val updatedResult = reFiltered ?: current.latestResult
+            val validSelection = current.selectedObjectInstance?.takeIf { sel ->
+                updatedResult?.objects?.any { it.instanceIndex == sel } == true
+            }
+            current.copy(
+                inputConfig = clampedConfig,
+                latestResult = updatedResult,
+                selectedObjectInstance = validSelection
+            )
+        }
+
+        // Only re-run native Mirage inference on static/frozen frames if native model options changed
+        if (!clampedConfig.hasSameNativeInferenceInputs(oldConfig) && isUserVisibleVolatile) {
+            _uiState.value.displayedStaticBitmap?.let { bmp ->
+                triggerStaticFrameAnalysis(bmp)
+            }
+        }
+    }
+
+    fun adjustTopNLimit(delta: Int) {
+        val current = _uiState.value.inputConfig
+        val nextTopN = (current.topNConfidenceLimit + delta).coerceIn(
+            MirageInputConfig.MIN_TOP_N,
+            MirageInputConfig.MAX_TOP_N
+        )
+        if (nextTopN != current.topNConfidenceLimit) {
+            updateInputConfig(current.copy(topNConfidenceLimit = nextTopN))
+        }
+    }
+
+    fun cycleSamplingRate() {
+        val current = _uiState.value.inputConfig
+        updateInputConfig(
+            current.copy(samplingIntervalMs = current.nextSamplingPresetIntervalMs())
+        )
     }
 
     fun applyPreset(preset: MirageTaskPreset) {
@@ -353,17 +463,23 @@ class MirageViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun triggerStaticFrameAnalysis(bitmap: Bitmap) {
-        if (_uiState.value.engineStatus !is MirageEngineStatus.Ready) return
+        if (!isUserVisibleVolatile || _uiState.value.engineStatus !is MirageEngineStatus.Ready) return
 
         staticInferenceJob?.cancel()
         staticInferenceJob = viewModelScope.launch {
             _uiState.update { it.copy(isReanalyzingStatic = true, lastErrorBanner = null) }
-            val result = engine.analyze(bitmap, _uiState.value.inputConfig)
+            val activeConfig = _uiState.value.inputConfig
+            val result = engine.analyze(bitmap, activeConfig)
             result.fold(
-                onSuccess = { parsed ->
+                onSuccess = { unfilteredParsed ->
+                    lastUnfilteredResult = unfilteredParsed
+                    val filtered = MirageResultFilter.filterTopNByConfidence(
+                        result = unfilteredParsed,
+                        topN = _uiState.value.inputConfig.topNConfidenceLimit
+                    )
                     _uiState.update {
                         it.copy(
-                            latestResult = parsed,
+                            latestResult = filtered,
                             isReanalyzingStatic = false
                         )
                     }

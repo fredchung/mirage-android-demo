@@ -6,6 +6,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.util.Locale
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
@@ -105,10 +106,25 @@ enum class MirageTaskPreset(val displayLabel: String, val subtitle: String) {
 }
 
 /**
- * Complete immutable configuration representing all supported tweaks to Mirage's input instructions.
+ * Quick presets for live camera inference cadence (`samplingIntervalMs`).
+ */
+enum class MirageSamplingPreset(val intervalMs: Long, val shortLabel: String, val detailLabel: String) {
+    MAX_FPS(0L, "Max", "Continuous (no delay)"),
+    FAST_4HZ(250L, "0.25s", "4.0 Hz · 250 ms"),
+    BALANCED_2HZ(500L, "0.5s", "2.0 Hz · 500 ms"),
+    CALM_1HZ(1000L, "1.0s", "1.0 Hz · 1.0 s"),
+    BATTERY_SAVER_05HZ(2000L, "2.0s", "0.5 Hz · 2.0 s"),
+    ULTRA_SAVER_03HZ(3000L, "3.0s", "0.33 Hz · 3.0 s")
+}
+
+/**
+ * Complete immutable configuration representing all supported tweaks to Mirage's input instructions
+ * plus live camera battery & decluttering controls ([samplingIntervalMs] and [topNConfidenceLimit]).
  */
 data class MirageInputConfig(
     val activePreset: MirageTaskPreset = MirageTaskPreset.FAST_LIVE_OBJECTS,
+    val samplingIntervalMs: Long = 1000L,
+    val topNConfidenceLimit: Int = 4,
     val sections: Set<MirageSection> = setOf(MirageSection.OBJECTS, MirageSection.SCENE),
     val fields: Set<MirageField> = setOf(
         MirageField.BBOX,
@@ -118,10 +134,10 @@ data class MirageInputConfig(
     val maskFormat: MirageMaskFormat = MirageMaskFormat.POLYGONS,
     val language: MirageLanguage = MirageLanguage.EN,
     val keywordsInput: String = "",
-    val objectConfidence: Float = 0.30f,
-    val textConfidence: Float = 0.30f,
-    val maxObjects: Int = 24,
-    val maxTextLines: Int = 16,
+    val objectConfidence: Float = 0.35f,
+    val textConfidence: Float = 0.35f,
+    val maxObjects: Int = 20,
+    val maxTextLines: Int = 12,
     val maxTokens: Int = 256,
     val nmsEnabled: Boolean = true,
     val nmsIou: Float = 0.70f,
@@ -132,6 +148,67 @@ data class MirageInputConfig(
     val customDecisionChoices: String = "mug, laptop, phone, book, bottle"
 ) {
     /**
+     * Compact label for the HUD badge / button (e.g. "Max", "0.5s", "1.0s").
+     */
+    val samplingShortLabel: String
+        get() = if (samplingIntervalMs <= 0L) {
+            "Max"
+        } else if (samplingIntervalMs % 1000L == 0L) {
+            "${samplingIntervalMs / 1000L}s"
+        } else {
+            String.format(Locale.US, "%.2fs", samplingIntervalMs / 1000f).trimEnd('0').trimEnd('.') + "s"
+        }
+
+    /**
+     * Detailed description of the current sampling interval & frequency.
+     */
+    val samplingDetailLabel: String
+        get() = if (samplingIntervalMs <= 0L) {
+            "Continuous (Max FPS)"
+        } else {
+            val seconds = samplingIntervalMs / 1000f
+            val hz = 1000f / samplingIntervalMs.toFloat()
+            String.format(Locale.US, "Every %.2fs (%.1f Hz)", seconds, hz)
+        }
+
+    /**
+     * Returns true when two configs produce identical native `cactus_describe` runs
+     * (i.e. only UI/cadence filters like [samplingIntervalMs] or [topNConfidenceLimit] changed).
+     */
+    fun hasSameNativeInferenceInputs(other: MirageInputConfig): Boolean {
+        return sections == other.sections &&
+            fields == other.fields &&
+            maskFormat == other.maskFormat &&
+            language == other.language &&
+            normalizedKeywords() == other.normalizedKeywords() &&
+            objectConfidence == other.objectConfidence &&
+            textConfidence == other.textConfidence &&
+            max(maxObjects, topNConfidenceLimit) == max(other.maxObjects, other.topNConfidenceLimit) &&
+            maxTextLines == other.maxTextLines &&
+            maxTokens == other.maxTokens &&
+            nmsEnabled == other.nmsEnabled &&
+            nmsIou == other.nmsIou &&
+            agnosticNms == other.agnosticNms &&
+            cpuThreads == other.cpuThreads &&
+            decisionPreset == other.decisionPreset &&
+            customDecisionField == other.customDecisionField &&
+            customDecisionChoices == other.customDecisionChoices
+    }
+
+    /**
+     * Cycles through [MirageSamplingPreset] intervals for 1-tap adjustment from the main camera bar.
+     */
+    fun nextSamplingPresetIntervalMs(): Long {
+        val presets = MirageSamplingPreset.entries
+        val currentIdx = presets.indexOfFirst { it.intervalMs == samplingIntervalMs }
+        return if (currentIdx < 0) {
+            MirageSamplingPreset.CALM_1HZ.intervalMs
+        } else {
+            presets[(currentIdx + 1) % presets.size].intervalMs
+        }
+    }
+
+    /**
      * Rounds floats cleanly to 2 decimal places so JSON options stay compact and deterministic.
      */
     private fun round2(value: Float): Double =
@@ -139,14 +216,15 @@ data class MirageInputConfig(
 
     /**
      * Builds the JSON `options` string passed to `cactus_describe` for the visual perception pass.
-     * Note: `form` is intentionally executed in its own pass via [toFormOptionsJson] when enabled,
-     * because `cactus_describe` returns `{"form": ...}` exclusively when `form` is present.
+     * Always includes `"score"` so Top-N confidence ranking has calibrated scores for every proposal.
      */
     fun toDescribeOptionsJson(): String {
         val orderedSections = MirageSection.entries.filter { it in sections }
             .ifEmpty { listOf(MirageSection.OBJECTS) }
-        val orderedFields = MirageField.entries.filter { it in fields }
+        val fieldsWithScore = fields + MirageField.SCORE
+        val orderedFields = MirageField.entries.filter { it in fieldsWithScore }
             .ifEmpty { listOf(MirageField.BBOX, MirageField.SCORE) }
+        val effectiveMaxObjects = max(maxObjects, topNConfidenceLimit).coerceIn(1, 64)
 
         val obj = buildJsonObject {
             put("sections", buildJsonArray {
@@ -161,9 +239,9 @@ data class MirageInputConfig(
             put("conf", round2(objectConfidence))
             if (MirageSection.TEXT in orderedSections) {
                 put("text_conf", round2(textConfidence))
-                put("max_text_lines", maxTextLines.coerceIn(1, 32))
+                put("max_text_lines", max(maxTextLines, topNConfidenceLimit).coerceIn(1, 32))
             }
-            put("max_objects", maxObjects.coerceIn(1, 64))
+            put("max_objects", effectiveMaxObjects)
             put("max_tokens", maxTokens.coerceIn(64, 768))
             put("nms", nmsEnabled)
             if (nmsEnabled) {
@@ -261,6 +339,11 @@ data class MirageInputConfig(
     }
 
     companion object {
+        const val MIN_TOP_N = 1
+        const val MAX_TOP_N = 20
+        const val MIN_SAMPLING_MS = 0L
+        const val MAX_SAMPLING_MS = 5000L
+
         fun fromPreset(preset: MirageTaskPreset, current: MirageInputConfig = MirageInputConfig()): MirageInputConfig {
             return when (preset) {
                 MirageTaskPreset.FAST_LIVE_OBJECTS -> current.copy(

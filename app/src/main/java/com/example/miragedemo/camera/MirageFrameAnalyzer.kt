@@ -2,6 +2,7 @@ package com.example.miragedemo.camera
 
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import android.os.SystemClock
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import java.util.concurrent.atomic.AtomicBoolean
@@ -9,32 +10,90 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Non-blocking CameraX [ImageAnalysis.Analyzer] that converts the latest camera frame
- * into an upright, adaptively scaled [Bitmap] (`ARGB_8888`), immediately releases the
- * [ImageProxy] buffer back to CameraX, and hands the frame to the inference callback.
- *
- * Intermediate frames arriving while an inference pass is active are dropped without
- * blocking the camera pipeline.
+ * Thread-safe gate enforcing:
+ * 1. Immediate rejection when paused or when the app is invisible / screen is off.
+ * 2. Single in-flight inference backpressure (never queues up frames).
+ * 3. User-configurable sampling interval (`samplingIntervalMs`) measured from the completion
+ *    of the previous inference pass, avoiding unnecessary `Bitmap` allocations and CPU/NPU burn.
+ */
+class SamplingRateGate(
+    private val clockMsProvider: () -> Long = SystemClock::elapsedRealtime
+) {
+    private val inFlight = AtomicBoolean(false)
+
+    @Volatile
+    private var lastCompletedAtMs: Long = 0L
+
+    @Volatile
+    private var hasCompletedOnce: Boolean = false
+
+    fun tryAcquire(isPaused: Boolean, samplingIntervalMs: Long): Boolean {
+        if (isPaused) return false
+
+        val interval = samplingIntervalMs.coerceAtLeast(0L)
+        if (interval > 0L && hasCompletedOnce) {
+            val elapsed = clockMsProvider() - lastCompletedAtMs
+            if (elapsed in 0 until interval) {
+                return false
+            }
+        }
+
+        return inFlight.compareAndSet(false, true)
+    }
+
+    fun release(recordSampleTimestamp: Boolean) {
+        if (recordSampleTimestamp) {
+            lastCompletedAtMs = clockMsProvider()
+            hasCompletedOnce = true
+        }
+        inFlight.set(false)
+    }
+
+    fun resetThrottle() {
+        hasCompletedOnce = false
+        lastCompletedAtMs = 0L
+    }
+}
+
+/**
+ * Non-blocking CameraX [ImageAnalysis.Analyzer] that throttles frame sampling according to
+ * [samplingIntervalMsProvider], stops immediately when [isPausedProvider] is true (e.g., frozen,
+ * backgrounded, or screen off), converts the accepted frame into an upright scaled [Bitmap]
+ * (`ARGB_8888`), releases the [ImageProxy] buffer back to CameraX before running inference,
+ * and hands the frame to [onUprightFrameReady].
  */
 class MirageFrameAnalyzer(
     private val isPausedProvider: () -> Boolean,
+    private val samplingIntervalMsProvider: () -> Long,
     private val maxLongSideProvider: () -> Int,
-    private val onUprightFrameReady: (uprightBitmap: Bitmap, finishCallback: () -> Unit) -> Unit
+    private val onUprightFrameReady: (uprightBitmap: Bitmap, finishCallback: () -> Unit) -> Unit,
+    private val gate: SamplingRateGate = SamplingRateGate()
 ) : ImageAnalysis.Analyzer {
 
-    private val isInferenceInFlight = AtomicBoolean(false)
+    fun resetThrottle() {
+        gate.resetThrottle()
+    }
 
     override fun analyze(image: ImageProxy) {
-        if (isPausedProvider() || !isInferenceInFlight.compareAndSet(false, true)) {
+        if (!gate.tryAcquire(
+                isPaused = isPausedProvider(),
+                samplingIntervalMs = samplingIntervalMsProvider()
+            )
+        ) {
+            // Drop immediately without allocating a Bitmap
             image.close()
             return
         }
 
         val uprightBitmap: Bitmap? = try {
-            val rawBitmap = image.toBitmap()
-            val rotationDegrees = image.imageInfo.rotationDegrees
-            val targetMaxSide = maxLongSideProvider().coerceIn(320, 1280)
-            transformToUprightScaledBitmap(rawBitmap, rotationDegrees, targetMaxSide)
+            if (isPausedProvider()) {
+                null
+            } else {
+                val rawBitmap = image.toBitmap()
+                val rotationDegrees = image.imageInfo.rotationDegrees
+                val targetMaxSide = maxLongSideProvider().coerceIn(320, 1280)
+                transformToUprightScaledBitmap(rawBitmap, rotationDegrees, targetMaxSide)
+            }
         } catch (_: Throwable) {
             null
         } finally {
@@ -43,12 +102,12 @@ class MirageFrameAnalyzer(
         }
 
         if (uprightBitmap == null) {
-            isInferenceInFlight.set(false)
+            gate.release(recordSampleTimestamp = false)
             return
         }
 
         onUprightFrameReady(uprightBitmap) {
-            isInferenceInFlight.set(false)
+            gate.release(recordSampleTimestamp = true)
         }
     }
 

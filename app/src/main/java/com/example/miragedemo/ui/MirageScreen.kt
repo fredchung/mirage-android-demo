@@ -29,12 +29,15 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Cameraswitch
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Remove
+import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material3.AssistChip
@@ -46,11 +49,13 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -68,6 +73,7 @@ import com.example.miragedemo.model.MirageEngineStatus
 import com.example.miragedemo.model.MirageField
 import com.example.miragedemo.model.MirageFormFieldResult
 import com.example.miragedemo.model.MirageInferenceResult
+import com.example.miragedemo.model.MirageInputConfig
 import com.example.miragedemo.model.MirageObject
 import com.example.miragedemo.model.MirageSection
 import com.example.miragedemo.model.MirageTaskPreset
@@ -77,6 +83,7 @@ import com.example.miragedemo.ui.components.InferenceTweaksSheet
 import com.example.miragedemo.ui.permissions.CameraPermissionGate
 import com.example.miragedemo.ui.theme.ObjectColorPalette
 import com.example.miragedemo.ui.util.ViewportScaleMode
+import com.example.miragedemo.ui.util.rememberIsAppVisibleAndInteractive
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -85,6 +92,12 @@ fun MirageScreen(
     viewModel: MirageViewModel = viewModel()
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val isAppVisible by rememberIsAppVisibleAndInteractive()
+
+    // Immediately pause/resume ViewModel inference jobs when app visibility or screen state changes
+    LaunchedEffect(isAppVisible) {
+        viewModel.setAppVisible(isAppVisible)
+    }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -119,7 +132,9 @@ fun MirageScreen(
                 // 1. Live CameraX Feed or Frozen/Picked Image Viewport
                 CameraPreviewViewport(
                     lensFacing = uiState.lensFacing,
+                    isAppVisible = isAppVisible,
                     isLivePaused = isStaticOrFrozen,
+                    samplingIntervalMs = uiState.inputConfig.samplingIntervalMs,
                     analysisMaxLongSide = uiState.liveAnalysisMaxLongSide,
                     staticOrFrozenBitmap = uiState.displayedStaticBitmap,
                     onLiveFrameReady = viewModel::onLiveCameraFrame,
@@ -127,7 +142,7 @@ fun MirageScreen(
                     modifier = Modifier.fillMaxSize()
                 )
 
-                // 2. Multi-color Object Bounding Boxes, Labels, Masks & OCR Overlay
+                // 2. Multi-color Object Bounding Boxes, Labels, Masks & OCR Overlay (Top-N filtered)
                 DetectionOverlayCanvas(
                     result = uiState.latestResult,
                     scaleMode = if (isStaticOrFrozen) {
@@ -157,7 +172,7 @@ fun MirageScreen(
                         .padding(horizontal = 12.dp, vertical = 8.dp)
                 )
 
-                // 4. Bottom Insights Card + Preset Bar + Controls
+                // 4. Bottom Insights Card + Quick Sampling/Top-N Bar + Controls
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -178,6 +193,8 @@ fun MirageScreen(
                     BottomControlDeck(
                         uiState = uiState,
                         onSelectPreset = viewModel::applyPreset,
+                        onAdjustTopN = viewModel::adjustTopNLimit,
+                        onCycleSamplingRate = viewModel::cycleSamplingRate,
                         onToggleFreezeOrResume = viewModel::toggleFreezeLiveFeed,
                         onResumeLiveCamera = viewModel::resumeLiveCamera,
                         onOpenTweaks = { viewModel.setTweaksSheetOpen(true) }
@@ -228,9 +245,10 @@ private fun TopCameraHudBar(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        val dotColor = when (uiState.engineStatus) {
-                            is MirageEngineStatus.Ready -> Color(0xFF34D399)
-                            is MirageEngineStatus.Error -> Color(0xFFFF6B6B)
+                        val dotColor = when {
+                            !uiState.isAppVisible -> Color(0xFF94A3B8)
+                            uiState.engineStatus is MirageEngineStatus.Ready -> Color(0xFF34D399)
+                            uiState.engineStatus is MirageEngineStatus.Error -> Color(0xFFFF6B6B)
                             else -> Color(0xFFFBBF24)
                         }
                         Box(
@@ -239,12 +257,13 @@ private fun TopCameraHudBar(
                                 .background(dotColor, CircleShape)
                         )
                         Text(
-                            text = when (val status = uiState.engineStatus) {
-                                is MirageEngineStatus.Ready -> status.backendLabel
-                                is MirageEngineStatus.ProvisioningWeights -> status.message
-                                is MirageEngineStatus.LoadingNativeEngine -> "Loading 21.6 MB Mirage into Cactus engine..."
-                                is MirageEngineStatus.Error -> "Engine Error: ${status.reason}"
-                                MirageEngineStatus.Idle -> "Initializing Mirage..."
+                            text = when {
+                                !uiState.isAppVisible -> "Paused (Battery Saver)"
+                                uiState.engineStatus is MirageEngineStatus.Ready -> uiState.engineStatus.backendLabel
+                                uiState.engineStatus is MirageEngineStatus.ProvisioningWeights -> uiState.engineStatus.message
+                                uiState.engineStatus is MirageEngineStatus.LoadingNativeEngine -> "Loading 21.6 MB Mirage into Cactus engine..."
+                                uiState.engineStatus is MirageEngineStatus.Error -> "Engine Error: ${uiState.engineStatus.reason}"
+                                else -> "Initializing Mirage..."
                             },
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
@@ -256,12 +275,15 @@ private fun TopCameraHudBar(
 
                     val result = uiState.latestResult
                     val statsText = buildString {
-                        append("Lang: ${uiState.inputConfig.language.code.uppercase(Locale.US)}")
+                        append("Rate: ${uiState.inputConfig.samplingShortLabel}")
+                        append(" · Top ${uiState.inputConfig.topNConfidenceLimit}")
                         if (result != null) {
+                            val shownCount = result.objects.size + result.textLines.size
                             append(" · ${result.latencyMs} ms")
-                            append(" · ${result.objects.size} obj")
-                            if (result.textLines.isNotEmpty()) {
-                                append(" · ${result.textLines.size} OCR")
+                            if (result.totalRecognizedCount > shownCount) {
+                                append(" · $shownCount/${result.totalRecognizedCount} shown")
+                            } else {
+                                append(" · $shownCount shown")
                             }
                         }
                         if (uiState.isReanalyzingStatic) {
@@ -271,7 +293,9 @@ private fun TopCameraHudBar(
                     Text(
                         text = statsText,
                         style = MaterialTheme.typography.labelSmall,
-                        color = Color(0xFFB7C4D1)
+                        color = Color(0xFFB7C4D1),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
@@ -404,7 +428,7 @@ private fun PerceptionSummaryCard(
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Color-coded object legend chips
+            // Color-coded object legend chips (sorted highest-confidence first)
             if (result.objects.isNotEmpty()) {
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -608,6 +632,8 @@ private fun DecisionProbabilityRow(field: MirageFormFieldResult) {
 private fun BottomControlDeck(
     uiState: MirageUiState,
     onSelectPreset: (MirageTaskPreset) -> Unit,
+    onAdjustTopN: (Int) -> Unit,
+    onCycleSamplingRate: () -> Unit,
     onToggleFreezeOrResume: () -> Unit,
     onResumeLiveCamera: () -> Unit,
     onOpenTweaks: () -> Unit
@@ -622,6 +648,79 @@ private fun BottomControlDeck(
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            // Quick inline controls for Top-N Confidence Limit & Sampling Rate
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // Top-N Confidence Stepper Pill
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFF172432))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    IconButton(
+                        onClick = { onAdjustTopN(-1) },
+                        enabled = uiState.inputConfig.topNConfidenceLimit > MirageInputConfig.MIN_TOP_N,
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Remove,
+                            contentDescription = "Decrease max recognized items",
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    Text(
+                        text = "Top ${uiState.inputConfig.topNConfidenceLimit} Conf",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
+                        maxLines = 1
+                    )
+                    IconButton(
+                        onClick = { onAdjustTopN(1) },
+                        enabled = uiState.inputConfig.topNConfidenceLimit < MirageInputConfig.MAX_TOP_N,
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Add,
+                            contentDescription = "Increase max recognized items",
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+
+                // 1-Tap Sampling Rate Cycle Pill
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFF172432))
+                        .clickable(onClick = onCycleSamplingRate)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Speed,
+                        contentDescription = "Cycle sampling rate",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "Rate: ${uiState.inputConfig.samplingShortLabel}",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White,
+                        maxLines = 1
+                    )
+                }
+            }
+
             // Quick 1-tap input override presets
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -695,7 +794,7 @@ private fun BottomControlDeck(
                                 .padding(end = 4.dp)
                         )
                     }
-                    Text("Input Tweaks")
+                    Text("Settings & Tweaks")
                 }
             }
         }

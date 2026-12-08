@@ -29,13 +29,17 @@ import com.example.miragedemo.camera.MirageFrameAnalyzer
 import java.util.concurrent.Executors
 
 /**
- * Live CameraX viewport bound to Compose lifecycle, with seamless transition to a frozen
- * camera frame or user-picked static image when paused/inspecting.
+ * Live CameraX viewport bound to Compose lifecycle and screen/window visibility:
+ * - Unbinds CameraX completely (`cameraProvider.unbindAll()`) whenever [isAppVisible] becomes false
+ *   (app backgrounded or screen turned off) so zero camera sensor or inference power is consumed.
+ * - Enforces [samplingIntervalMs] in [MirageFrameAnalyzer] before `Bitmap` conversion.
  */
 @Composable
 fun CameraPreviewViewport(
     lensFacing: Int,
+    isAppVisible: Boolean,
     isLivePaused: Boolean,
+    samplingIntervalMs: Long,
     analysisMaxLongSide: Int,
     staticOrFrozenBitmap: Bitmap?,
     onLiveFrameReady: (uprightBitmap: Bitmap, onComplete: () -> Unit) -> Unit,
@@ -62,7 +66,9 @@ fun CameraPreviewViewport(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    val currentPaused = rememberUpdatedState(isLivePaused)
+    val effectivePaused = isLivePaused || !isAppVisible
+    val currentPaused = rememberUpdatedState(effectivePaused)
+    val currentSamplingMs = rememberUpdatedState(samplingIntervalMs)
     val currentMaxSide = rememberUpdatedState(analysisMaxLongSide)
     val currentFrameCallback = rememberUpdatedState(onLiveFrameReady)
     val currentErrorCallback = rememberUpdatedState(onCameraError)
@@ -84,6 +90,7 @@ fun CameraPreviewViewport(
     val frameAnalyzer = remember(analysisExecutor) {
         MirageFrameAnalyzer(
             isPausedProvider = { currentPaused.value },
+            samplingIntervalMsProvider = { currentSamplingMs.value },
             maxLongSideProvider = { currentMaxSide.value },
             onUprightFrameReady = { bitmap, done ->
                 currentFrameCallback.value(bitmap, done)
@@ -91,9 +98,22 @@ fun CameraPreviewViewport(
         )
     }
 
-    LaunchedEffect(lensFacing, lifecycleOwner, previewView) {
+    // Reset throttle window whenever user changes sampling interval or returns to foreground
+    LaunchedEffect(samplingIntervalMs, isAppVisible, isLivePaused) {
+        if (isAppVisible && !isLivePaused) {
+            frameAnalyzer.resetThrottle()
+        }
+    }
+
+    LaunchedEffect(isAppVisible, lensFacing, lifecycleOwner, previewView) {
         try {
             val cameraProvider = ProcessCameraProvider.getInstance(context).await()
+            if (!isAppVisible) {
+                // App is backgrounded or screen is off: power down CameraX sensor & ISP immediately
+                cameraProvider.unbindAll()
+                return@LaunchedEffect
+            }
+
             val preview = Preview.Builder()
                 .build()
                 .also { it.surfaceProvider = previewView.surfaceProvider }
@@ -126,9 +146,11 @@ fun CameraPreviewViewport(
             )
         } catch (exc: Exception) {
             Log.e("CameraPreviewViewport", "Failed binding CameraX use cases", exc)
-            currentErrorCallback.value(
-                exc.localizedMessage ?: "No available camera found on this device/emulator."
-            )
+            if (isAppVisible) {
+                currentErrorCallback.value(
+                    exc.localizedMessage ?: "No available camera found on this device/emulator."
+                )
+            }
         }
     }
 
