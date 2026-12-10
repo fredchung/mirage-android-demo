@@ -35,15 +35,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.concurrent.futures.await
 import androidx.lifecycle.Observer
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.miragedemo.camera.MirageFrameAnalyzer
+import com.example.miragedemo.camera.awaitCameraProviderSafely
 import com.example.miragedemo.model.FrameCoordinateMetadata
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
@@ -52,8 +55,9 @@ import kotlin.math.roundToInt
  * - Groups [Preview] and [ImageAnalysis] via [UseCaseGroup] + [PreviewView.getViewPort] so both
  *   streams crop to the exact same WYSIWYG sensor region across portrait, landscape, 180° flips,
  *   and split-screen/tablet aspect ratios.
- * - Uses [DisplayManager.DisplayListener], `OnLayoutChangeListener`, and `LocalConfiguration`
- *   to keep `targetRotation` and `ViewPort` synchronized without recreating the Activity.
+ * - Uses [DisplayManager.DisplayListener], `OnLayoutChangeListener`, `onSizeChanged`, and
+ *   `LocalConfiguration` to keep `targetRotation` and `ViewPort` synchronized without recreating
+ *   the Activity.
  * - Publishes `previewView.sensorToViewTransform` on layout and stream changes so overlays align
  *   1:1 with the displayed preview pixels.
  * - Unbinds CameraX completely (`cameraProvider.unbindAll()`) whenever [isAppVisible] becomes false.
@@ -76,7 +80,9 @@ fun CameraPreviewViewport(
     onRotationChanged: () -> Unit,
     onSensorToViewTransformChanged: (FloatArray?) -> Unit,
     onCameraError: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    expectedViewportSizePx: IntSize = IntSize.Zero,
+    onCameraBound: () -> Unit = {}
 ) {
     if (staticOrFrozenBitmap != null) {
         LaunchedEffect(Unit) {
@@ -99,6 +105,7 @@ fun CameraPreviewViewport(
     }
 
     val context = LocalContext.current
+    val appContext = remember(context) { context.applicationContext ?: context }
     val lifecycleOwner = LocalLifecycleOwner.current
     val configuration = LocalConfiguration.current
 
@@ -112,6 +119,9 @@ fun CameraPreviewViewport(
     val currentRotationChanged = rememberUpdatedState(onRotationChanged)
     val currentTransformCallback = rememberUpdatedState(onSensorToViewTransformChanged)
     val currentErrorCallback = rememberUpdatedState(onCameraError)
+    val currentCameraBound = rememberUpdatedState(onCameraBound)
+
+    var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
 
     val previewView = remember(context) {
         PreviewView(context).apply {
@@ -129,28 +139,33 @@ fun CameraPreviewViewport(
         mutableIntStateOf(resolveDisplayRotation(previewView, context))
     }
     val currentDisplayRotation = rememberUpdatedState(displayRotation)
-    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
+    var viewportSize by remember { mutableStateOf(expectedViewportSizePx) }
 
     var boundPreview by remember { mutableStateOf<Preview?>(null) }
     var boundImageAnalysis by remember { mutableStateOf<ImageAnalysis?>(null) }
     var lastPublishedTransform by remember { mutableStateOf<FloatArray?>(null) }
 
     fun refreshSensorToViewTransform() {
-        val matrix = previewView.sensorToViewTransform
-        val values = if (matrix != null) {
-            FloatArray(9).also { matrix.getValues(it) }
-        } else {
-            null
-        }
-        val unchanged = when {
-            values == null && lastPublishedTransform == null -> true
-            values != null && lastPublishedTransform != null ->
-                values.contentEquals(lastPublishedTransform)
-            else -> false
-        }
-        if (!unchanged) {
-            lastPublishedTransform = values?.copyOf()
-            currentTransformCallback.value(values)
+        runCatching {
+            if (!previewView.isAttachedToWindow || previewView.width <= 0 || previewView.height <= 0) {
+                return@runCatching
+            }
+            val matrix = previewView.sensorToViewTransform
+            val values = if (matrix != null) {
+                FloatArray(9).also { matrix.getValues(it) }
+            } else {
+                null
+            }
+            val unchanged = when {
+                values == null && lastPublishedTransform == null -> true
+                values != null && lastPublishedTransform != null ->
+                    values.contentEquals(lastPublishedTransform)
+                else -> false
+            }
+            if (!unchanged) {
+                lastPublishedTransform = values?.copyOf()
+                currentTransformCallback.value(values)
+            }
         }
     }
 
@@ -189,6 +204,13 @@ fun CameraPreviewViewport(
     }
 
     DisposableEffect(previewView, context, lifecycleOwner) {
+        if (previewView.width > 0 && previewView.height > 0) {
+            val currentSize = IntSize(previewView.width, previewView.height)
+            if (currentSize != viewportSize) {
+                viewportSize = currentSize
+            }
+        }
+
         val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
         val displayListener = object : DisplayManager.DisplayListener {
             override fun onDisplayChanged(displayId: Int) {
@@ -256,12 +278,39 @@ fun CameraPreviewViewport(
         0
     }
 
-    LaunchedEffect(isAppVisible, lensFacing, displayRotation, viewportAspectBucket, lifecycleOwner, previewView) {
+    // Resolve ProcessCameraProvider once per composition lifetime without ever cancelling
+    // CameraX's singleton initialization ListenableFuture on layout/rotation restarts.
+    LaunchedEffect(appContext) {
+        if (cameraProvider == null) {
+            try {
+                cameraProvider = awaitCameraProviderSafely(appContext)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (exc: Exception) {
+                Log.e("CameraPreviewViewport", "Failed initializing ProcessCameraProvider", exc)
+                if (isAppVisible) {
+                    currentErrorCallback.value(
+                        exc.localizedMessage ?: "Failed initializing CameraX provider."
+                    )
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(
+        cameraProvider,
+        isAppVisible,
+        lensFacing,
+        displayRotation,
+        viewportAspectBucket,
+        lifecycleOwner,
+        previewView
+    ) {
+        val provider = cameraProvider ?: return@LaunchedEffect
         try {
-            val cameraProvider = ProcessCameraProvider.getInstance(context).await()
             if (!isAppVisible) {
                 // App is backgrounded or screen is off: power down CameraX sensor & ISP immediately
-                cameraProvider.unbindAll()
+                provider.unbindAll()
                 boundPreview = null
                 boundImageAnalysis = null
                 lastPublishedTransform = null
@@ -269,10 +318,13 @@ fun CameraPreviewViewport(
                 return@LaunchedEffect
             }
 
-            if (viewportSize.width <= 0 || viewportSize.height <= 0) {
-                // Wait for PreviewView to measure/layout so ViewPort and display.rotation are valid
-                return@LaunchedEffect
+            // Coalesce simultaneous displayRotation + viewportAspectBucket updates during a rotation
+            if (boundPreview != null) {
+                delay(40L)
             }
+
+            // Always unbind before setting surfaceProvider & rebinding to avoid stale TextureView surfaces
+            provider.unbindAll()
 
             val preview = Preview.Builder()
                 .setTargetRotation(displayRotation)
@@ -284,26 +336,18 @@ fun CameraPreviewViewport(
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                 .build()
-                .also { it.setAnalyzer(analysisExecutor, frameAnalyzer) }
-
-            val viewPort = previewView.getViewPort(displayRotation)
-                ?: ViewPort.Builder(
-                    Rational(viewportSize.width, viewportSize.height),
-                    displayRotation
-                ).setScaleType(ViewPort.FILL_CENTER).build()
-
-            val useCaseGroup = UseCaseGroup.Builder()
-                .addUseCase(preview)
-                .addUseCase(imageAnalysis)
-                .setViewPort(viewPort)
-                .build()
+                .also {
+                    if (!analysisExecutor.isShutdown) {
+                        it.setAnalyzer(analysisExecutor, frameAnalyzer)
+                    }
+                }
 
             val requestedSelector = CameraSelector.Builder()
                 .requireLensFacing(lensFacing)
                 .build()
 
             val effectiveSelector = if (runCatching {
-                    cameraProvider.hasCamera(requestedSelector)
+                    provider.hasCamera(requestedSelector)
                 }.getOrDefault(false)
             ) {
                 requestedSelector
@@ -311,16 +355,53 @@ fun CameraPreviewViewport(
                 CameraSelector.DEFAULT_BACK_CAMERA
             }
 
-            cameraProvider.unbindAll()
-            cameraProvider.bindToLifecycle(
-                lifecycleOwner,
-                effectiveSelector,
-                useCaseGroup
-            )
+            val viewPort = previewView.getViewPort(displayRotation)
+                ?: viewportSize.takeIf { it.width > 0 && it.height > 0 }?.let {
+                    ViewPort.Builder(
+                        Rational(it.width, it.height),
+                        displayRotation
+                    ).setScaleType(ViewPort.FILL_CENTER).build()
+                }
+
+            var boundWithGroup = false
+            if (viewPort != null) {
+                val useCaseGroup = UseCaseGroup.Builder()
+                    .addUseCase(preview)
+                    .addUseCase(imageAnalysis)
+                    .setViewPort(viewPort)
+                    .build()
+                boundWithGroup = runCatching {
+                    provider.bindToLifecycle(
+                        lifecycleOwner,
+                        effectiveSelector,
+                        useCaseGroup
+                    )
+                    true
+                }.getOrElse { exc ->
+                    Log.w("CameraPreviewViewport", "UseCaseGroup bind failed; falling back to direct bind", exc)
+                    provider.unbindAll()
+                    false
+                }
+            }
+
+            if (!boundWithGroup) {
+                preview.surfaceProvider = previewView.surfaceProvider
+                provider.bindToLifecycle(
+                    lifecycleOwner,
+                    effectiveSelector,
+                    preview,
+                    imageAnalysis
+                )
+            }
+
             boundPreview = preview
             boundImageAnalysis = imageAnalysis
             frameAnalyzer.resetThrottle()
+            currentCameraBound.value()
             previewView.post { refreshSensorToViewTransform() }
+            previewView.postDelayed({ refreshSensorToViewTransform() }, 150L)
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (exc: Exception) {
             Log.e("CameraPreviewViewport", "Failed binding CameraX use cases", exc)
             if (isAppVisible) {
@@ -334,7 +415,10 @@ fun CameraPreviewViewport(
     DisposableEffect(Unit) {
         onDispose {
             runCatching {
-                ProcessCameraProvider.getInstance(context).takeIf { it.isDone }?.get()?.unbindAll()
+                val provider = cameraProvider ?: ProcessCameraProvider.getInstance(appContext)
+                    .takeIf { it.isDone && !it.isCancelled }
+                    ?.get()
+                provider?.unbindAll()
             }
             analysisExecutor.shutdown()
         }
@@ -344,6 +428,11 @@ fun CameraPreviewViewport(
         factory = { previewView },
         modifier = modifier
             .fillMaxSize()
+            .onSizeChanged { size ->
+                if (size.width > 0 && size.height > 0 && size != viewportSize) {
+                    viewportSize = size
+                }
+            }
             .background(Color.Black)
     )
 }

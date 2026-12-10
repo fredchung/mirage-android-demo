@@ -363,6 +363,12 @@ class MirageViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(lastErrorBanner = message) }
     }
 
+    fun clearCameraError() {
+        _uiState.update { current ->
+            if (current.lastErrorBanner != null) current.copy(lastErrorBanner = null) else current
+        }
+    }
+
     fun updateInputConfig(newConfig: MirageInputConfig) {
         val oldConfig = _uiState.value.inputConfig
         val clampedConfig = newConfig.copy(

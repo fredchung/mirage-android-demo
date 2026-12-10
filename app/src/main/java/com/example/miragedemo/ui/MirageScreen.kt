@@ -73,9 +73,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -140,6 +142,23 @@ fun MirageScreen(
             heightDp = maxHeight.value
         )
         val sideWidthDp = computeSidePanelWidthDp(maxWidth.value, layoutMode)
+        val density = LocalDensity.current
+        val expectedViewportSizePx = with(density) {
+            when (layoutMode) {
+                AdaptiveLayoutMode.COMPACT_PORTRAIT -> IntSize(
+                    width = maxWidth.roundToPx().coerceAtLeast(1),
+                    height = maxHeight.roundToPx().coerceAtLeast(1)
+                )
+                AdaptiveLayoutMode.COMPACT_LANDSCAPE -> IntSize(
+                    width = (maxWidth - sideWidthDp.dp).coerceAtLeast(1.dp).roundToPx(),
+                    height = maxHeight.roundToPx().coerceAtLeast(1)
+                )
+                AdaptiveLayoutMode.EXPANDED_TWO_PANE -> IntSize(
+                    width = (maxWidth - sideWidthDp.dp - 24.dp).coerceAtLeast(1.dp).roundToPx(),
+                    height = (maxHeight - 24.dp).coerceAtLeast(1.dp).roundToPx()
+                )
+            }
+        }
 
         CameraPermissionGate(
             hasStaticImageOverride = uiState.feedMode != FeedSourceMode.LIVE_CAMERA &&
@@ -151,24 +170,45 @@ fun MirageScreen(
             val mirrorHorizontally = !isStaticOrFrozen &&
                 uiState.lensFacing == CameraSelector.LENS_FACING_FRONT
 
-            when (layoutMode) {
-                AdaptiveLayoutMode.COMPACT_PORTRAIT -> {
-                    Box(modifier = Modifier.fillMaxSize()) {
-                        CameraViewportStage(
-                            uiState = uiState,
-                            isAppVisible = isAppVisible,
-                            isStaticOrFrozen = isStaticOrFrozen,
-                            mirrorHorizontally = mirrorHorizontally,
-                            sensorToViewMatrix = sensorToViewMatrix,
-                            captureGenerationProvider = viewModel::currentCaptureGeneration,
-                            onLiveFrameReady = viewModel::onLiveCameraFrame,
-                            onRotationChanged = viewModel::onViewportOrientationOrCameraChanged,
-                            onSensorToViewTransformChanged = { sensorToViewMatrix = it },
-                            onCameraError = viewModel::onCameraError,
-                            onSelectObject = { obj -> viewModel.selectObject(obj?.instanceIndex) },
-                            modifier = Modifier.fillMaxSize()
-                        )
+            val cameraStageModifier = when (layoutMode) {
+                AdaptiveLayoutMode.COMPACT_PORTRAIT -> Modifier.fillMaxSize()
+                AdaptiveLayoutMode.COMPACT_LANDSCAPE ->
+                    Modifier
+                        .fillMaxSize()
+                        .padding(end = sideWidthDp.dp)
+                AdaptiveLayoutMode.EXPANDED_TWO_PANE ->
+                    Modifier
+                        .fillMaxSize()
+                        .padding(end = sideWidthDp.dp)
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .displayCutoutPadding()
+                        .padding(12.dp)
+                        .clip(RoundedCornerShape(24.dp))
+            }
 
+            // Keep CameraViewportStage in a SINGLE stable slot as the first child of this root Box
+            // so rotating between Portrait, Landscape, and Two-Pane never destroys PreviewView/CameraX.
+            Box(modifier = Modifier.fillMaxSize()) {
+                CameraViewportStage(
+                    uiState = uiState,
+                    isAppVisible = isAppVisible,
+                    isStaticOrFrozen = isStaticOrFrozen,
+                    mirrorHorizontally = mirrorHorizontally,
+                    sensorToViewMatrix = sensorToViewMatrix,
+                    expectedViewportSizePx = expectedViewportSizePx,
+                    captureGenerationProvider = viewModel::currentCaptureGeneration,
+                    onLiveFrameReady = viewModel::onLiveCameraFrame,
+                    onRotationChanged = viewModel::onViewportOrientationOrCameraChanged,
+                    onSensorToViewTransformChanged = { sensorToViewMatrix = it },
+                    onCameraError = viewModel::onCameraError,
+                    onCameraBound = viewModel::clearCameraError,
+                    onSelectObject = { obj -> viewModel.selectObject(obj?.instanceIndex) },
+                    modifier = cameraStageModifier
+                )
+
+                when (layoutMode) {
+                    AdaptiveLayoutMode.COMPACT_PORTRAIT -> {
                         TopCameraHudBar(
                             uiState = uiState,
                             onSwitchCamera = viewModel::toggleCameraLens,
@@ -211,49 +251,23 @@ fun MirageScreen(
                             )
                         }
                     }
-                }
 
-                AdaptiveLayoutMode.COMPACT_LANDSCAPE -> {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .displayCutoutPadding()
-                            .navigationBarsPadding()
-                    ) {
-                        Box(
+                    AdaptiveLayoutMode.COMPACT_LANDSCAPE -> {
+                        CompactStatusBadge(
+                            uiState = uiState,
+                            onLoadDemoScene = viewModel::loadBuiltInDemoScene,
+                            onRetryEngineLoad = viewModel::initializeEngine,
                             modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                        ) {
-                            CameraViewportStage(
-                                uiState = uiState,
-                                isAppVisible = isAppVisible,
-                                isStaticOrFrozen = isStaticOrFrozen,
-                                mirrorHorizontally = mirrorHorizontally,
-                                sensorToViewMatrix = sensorToViewMatrix,
-                                captureGenerationProvider = viewModel::currentCaptureGeneration,
-                                onLiveFrameReady = viewModel::onLiveCameraFrame,
-                                onRotationChanged = viewModel::onViewportOrientationOrCameraChanged,
-                                onSensorToViewTransformChanged = { sensorToViewMatrix = it },
-                                onCameraError = viewModel::onCameraError,
-                                onSelectObject = { obj -> viewModel.selectObject(obj?.instanceIndex) },
-                                modifier = Modifier.fillMaxSize()
-                            )
-
-                            CompactStatusBadge(
-                                uiState = uiState,
-                                onLoadDemoScene = viewModel::loadBuiltInDemoScene,
-                                onRetryEngineLoad = viewModel::initializeEngine,
-                                modifier = Modifier
-                                    .align(Alignment.TopStart)
-                                    .statusBarsPadding()
-                                    .padding(10.dp)
-                            )
-                        }
+                                .align(Alignment.TopStart)
+                                .statusBarsPadding()
+                                .displayCutoutPadding()
+                                .padding(10.dp)
+                        )
 
                         Surface(
                             color = MaterialTheme.colorScheme.surface,
                             modifier = Modifier
+                                .align(Alignment.CenterEnd)
                                 .width(sideWidthDp.dp)
                                 .fillMaxHeight()
                         ) {
@@ -261,6 +275,8 @@ fun MirageScreen(
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .statusBarsPadding()
+                                    .navigationBarsPadding()
+                                    .displayCutoutPadding()
                                     .verticalScroll(rememberScrollState())
                                     .padding(12.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -302,57 +318,34 @@ fun MirageScreen(
                             }
                         }
                     }
-                }
 
-                AdaptiveLayoutMode.EXPANDED_TWO_PANE -> {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .statusBarsPadding()
-                            .navigationBarsPadding()
-                            .displayCutoutPadding()
-                    ) {
-                        Box(
+                    AdaptiveLayoutMode.EXPANDED_TWO_PANE -> {
+                        TopCameraHudBar(
+                            uiState = uiState,
+                            onSwitchCamera = viewModel::toggleCameraLens,
+                            onPickPhoto = launchPhotoPicker,
+                            onLoadDemoScene = viewModel::loadBuiltInDemoScene,
+                            onToggleRawJson = viewModel::toggleRawJsonExpanded,
+                            onRetryEngineLoad = viewModel::initializeEngine,
                             modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .padding(12.dp)
-                                .clip(RoundedCornerShape(24.dp))
-                        ) {
-                            CameraViewportStage(
-                                uiState = uiState,
-                                isAppVisible = isAppVisible,
-                                isStaticOrFrozen = isStaticOrFrozen,
-                                mirrorHorizontally = mirrorHorizontally,
-                                sensorToViewMatrix = sensorToViewMatrix,
-                                captureGenerationProvider = viewModel::currentCaptureGeneration,
-                                onLiveFrameReady = viewModel::onLiveCameraFrame,
-                                onRotationChanged = viewModel::onViewportOrientationOrCameraChanged,
-                                onSensorToViewTransformChanged = { sensorToViewMatrix = it },
-                                onCameraError = viewModel::onCameraError,
-                                onSelectObject = { obj -> viewModel.selectObject(obj?.instanceIndex) },
-                                modifier = Modifier.fillMaxSize()
-                            )
-
-                            TopCameraHudBar(
-                                uiState = uiState,
-                                onSwitchCamera = viewModel::toggleCameraLens,
-                                onPickPhoto = launchPhotoPicker,
-                                onLoadDemoScene = viewModel::loadBuiltInDemoScene,
-                                onToggleRawJson = viewModel::toggleRawJsonExpanded,
-                                onRetryEngineLoad = viewModel::initializeEngine,
-                                modifier = Modifier
-                                    .align(Alignment.TopCenter)
-                                    .padding(12.dp)
-                            )
-                        }
+                                .align(Alignment.TopStart)
+                                .fillMaxWidth()
+                                .padding(end = sideWidthDp.dp)
+                                .statusBarsPadding()
+                                .displayCutoutPadding()
+                                .padding(24.dp)
+                        )
 
                         Surface(
                             color = MaterialTheme.colorScheme.surface,
                             shape = RoundedCornerShape(topStart = 24.dp, bottomStart = 24.dp),
                             modifier = Modifier
+                                .align(Alignment.CenterEnd)
                                 .width(sideWidthDp.dp)
                                 .fillMaxHeight()
+                                .statusBarsPadding()
+                                .navigationBarsPadding()
+                                .displayCutoutPadding()
                         ) {
                             Column(modifier = Modifier.fillMaxSize()) {
                                 TabRow(selectedTabIndex = expandedPanelTab) {
@@ -455,6 +448,7 @@ private fun CameraViewportStage(
     isStaticOrFrozen: Boolean,
     mirrorHorizontally: Boolean,
     sensorToViewMatrix: FloatArray?,
+    expectedViewportSizePx: IntSize,
     captureGenerationProvider: () -> Long,
     onLiveFrameReady: (
         android.graphics.Bitmap,
@@ -466,7 +460,8 @@ private fun CameraViewportStage(
     onSensorToViewTransformChanged: (FloatArray?) -> Unit,
     onCameraError: (String) -> Unit,
     onSelectObject: (MirageObject?) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onCameraBound: () -> Unit = {}
 ) {
     Box(modifier = modifier.clipToBounds()) {
         CameraPreviewViewport(
@@ -481,6 +476,8 @@ private fun CameraViewportStage(
             onRotationChanged = onRotationChanged,
             onSensorToViewTransformChanged = onSensorToViewTransformChanged,
             onCameraError = onCameraError,
+            expectedViewportSizePx = expectedViewportSizePx,
+            onCameraBound = onCameraBound,
             modifier = Modifier.fillMaxSize()
         )
 
