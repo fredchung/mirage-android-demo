@@ -5,6 +5,7 @@ import android.graphics.Matrix
 import android.os.SystemClock
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import com.example.miragedemo.model.FrameCoordinateMetadata
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -56,17 +57,28 @@ class SamplingRateGate(
 }
 
 /**
- * Non-blocking CameraX [ImageAnalysis.Analyzer] that throttles frame sampling according to
- * [samplingIntervalMsProvider], stops immediately when [isPausedProvider] is true (e.g., frozen,
- * backgrounded, or screen off), converts the accepted frame into an upright scaled [Bitmap]
- * (`ARGB_8888`), releases the [ImageProxy] buffer back to CameraX before running inference,
- * and hands the frame to [onUprightFrameReady].
+ * Non-blocking CameraX [ImageAnalysis.Analyzer] that:
+ * 1. Throttles frame sampling according to [samplingIntervalMsProvider] and stops immediately when
+ *    [isPausedProvider] is true (e.g., frozen, backgrounded, or screen off).
+ * 2. Respects CameraX `ViewPort` `image.cropRect` and `imageInfo.rotationDegrees` to extract
+ *    an upright WYSIWYG cropped [Bitmap] (`ARGB_8888`) matching what the user sees in `PreviewView`.
+ * 3. Captures `sensorToBufferTransformMatrix`, `cropRect`, `rotationDegrees`, and generation ID
+ *    into [FrameCoordinateMetadata] so overlay boxes map accurately through `PreviewView.sensorToViewTransform`.
+ * 4. Releases the [ImageProxy] buffer back to CameraX in `finally` before running inference.
  */
 class MirageFrameAnalyzer(
     private val isPausedProvider: () -> Boolean,
     private val samplingIntervalMsProvider: () -> Long,
     private val maxLongSideProvider: () -> Int,
-    private val onUprightFrameReady: (uprightBitmap: Bitmap, finishCallback: () -> Unit) -> Unit,
+    private val displayRotationProvider: () -> Int,
+    private val isFrontCameraProvider: () -> Boolean,
+    private val captureGenerationProvider: () -> Long,
+    private val onUprightFrameReady: (
+        uprightBitmap: Bitmap,
+        metadata: FrameCoordinateMetadata,
+        captureGeneration: Long,
+        finishCallback: () -> Unit
+    ) -> Unit,
     private val gate: SamplingRateGate = SamplingRateGate()
 ) : ImageAnalysis.Analyzer {
 
@@ -85,39 +97,89 @@ class MirageFrameAnalyzer(
             return
         }
 
-        val uprightBitmap: Bitmap? = try {
-            if (isPausedProvider()) {
-                null
-            } else {
+        var uprightBitmap: Bitmap? = null
+        var metadata: FrameCoordinateMetadata? = null
+        val generation = captureGenerationProvider()
+
+        try {
+            if (!isPausedProvider() && generation == captureGenerationProvider()) {
+                val imgW = image.width.coerceAtLeast(1)
+                val imgH = image.height.coerceAtLeast(1)
+                val rawCrop = image.cropRect
+                val cropL = rawCrop.left.coerceIn(0, imgW - 1)
+                val cropT = rawCrop.top.coerceIn(0, imgH - 1)
+                val cropR = rawCrop.right.coerceIn(cropL + 1, imgW)
+                val cropB = rawCrop.bottom.coerceIn(cropT + 1, imgH)
+                val cropW = (cropR - cropL).coerceAtLeast(1)
+                val cropH = (cropB - cropT).coerceAtLeast(1)
+
+                val rotationDegrees = ((image.imageInfo.rotationDegrees % 360) + 360) % 360
+                val displayRotation = displayRotationProvider()
+                val isFront = isFrontCameraProvider()
+                val sensorToBufferValues = FloatArray(9).also {
+                    image.imageInfo.sensorToBufferTransformMatrix.getValues(it)
+                }
+
                 val rawBitmap = image.toBitmap()
-                val rotationDegrees = image.imageInfo.rotationDegrees
                 val targetMaxSide = maxLongSideProvider().coerceIn(320, 1280)
-                transformToUprightScaledBitmap(rawBitmap, rotationDegrees, targetMaxSide)
+                uprightBitmap = transformToUprightCroppedBitmap(
+                    source = rawBitmap,
+                    cropLeft = cropL,
+                    cropTop = cropT,
+                    cropWidth = cropW,
+                    cropHeight = cropH,
+                    rotationDegrees = rotationDegrees,
+                    maxLongSide = targetMaxSide
+                )
+                metadata = FrameCoordinateMetadata(
+                    cropLeft = cropL,
+                    cropTop = cropT,
+                    cropWidth = cropW,
+                    cropHeight = cropH,
+                    rotationDegrees = rotationDegrees,
+                    displayRotation = displayRotation,
+                    sensorToBufferValues = sensorToBufferValues,
+                    isFrontCamera = isFront
+                )
             }
         } catch (_: Throwable) {
-            null
+            uprightBitmap?.takeIf { !it.isRecycled }?.recycle()
+            uprightBitmap = null
+            metadata = null
         } finally {
             // Release CameraX hardware buffer BEFORE running Mirage inference
             image.close()
         }
 
-        if (uprightBitmap == null) {
+        val readyBitmap = uprightBitmap
+        val readyMetadata = metadata
+        if (readyBitmap == null || readyMetadata == null || generation != captureGenerationProvider()) {
+            readyBitmap?.takeIf { !it.isRecycled }?.recycle()
             gate.release(recordSampleTimestamp = false)
             return
         }
 
-        onUprightFrameReady(uprightBitmap) {
+        onUprightFrameReady(readyBitmap, readyMetadata, generation) {
             gate.release(recordSampleTimestamp = true)
         }
     }
 
-    private fun transformToUprightScaledBitmap(
+    private fun transformToUprightCroppedBitmap(
         source: Bitmap,
+        cropLeft: Int,
+        cropTop: Int,
+        cropWidth: Int,
+        cropHeight: Int,
         rotationDegrees: Int,
         maxLongSide: Int
     ): Bitmap {
-        val rotatedWidth = if (rotationDegrees % 180 != 0) source.height else source.width
-        val rotatedHeight = if (rotationDegrees % 180 != 0) source.width else source.height
+        val safeL = cropLeft.coerceIn(0, (source.width - 1).coerceAtLeast(0))
+        val safeT = cropTop.coerceIn(0, (source.height - 1).coerceAtLeast(0))
+        val safeW = cropWidth.coerceIn(1, (source.width - safeL).coerceAtLeast(1))
+        val safeH = cropHeight.coerceIn(1, (source.height - safeT).coerceAtLeast(1))
+
+        val rotatedWidth = if (rotationDegrees % 180 != 0) safeH else safeW
+        val rotatedHeight = if (rotationDegrees % 180 != 0) safeW else safeH
         val currentLongSide = max(rotatedWidth, rotatedHeight).coerceAtLeast(1)
         val scale = if (currentLongSide > maxLongSide) {
             maxLongSide.toFloat() / currentLongSide.toFloat()
@@ -125,7 +187,14 @@ class MirageFrameAnalyzer(
             1f
         }
 
-        if (rotationDegrees == 0 && scale == 1f && source.config == Bitmap.Config.ARGB_8888) {
+        val isFullUnrotated = safeL == 0 &&
+            safeT == 0 &&
+            safeW == source.width &&
+            safeH == source.height &&
+            rotationDegrees == 0 &&
+            scale == 1f
+
+        if (isFullUnrotated && source.config == Bitmap.Config.ARGB_8888) {
             return source
         }
 
@@ -140,14 +209,14 @@ class MirageFrameAnalyzer(
 
         val transformed = Bitmap.createBitmap(
             source,
-            0,
-            0,
-            source.width,
-            source.height,
+            safeL,
+            safeT,
+            safeW,
+            safeH,
             matrix,
             true
         )
-        if (transformed !== source) {
+        if (transformed !== source && !source.isRecycled) {
             source.recycle()
         }
         if (transformed.config == Bitmap.Config.ARGB_8888) {

@@ -20,6 +20,7 @@ import com.example.miragedemo.data.MirageModelRepository
 import com.example.miragedemo.inference.MirageEngine
 import com.example.miragedemo.inference.MirageEngineFactory
 import com.example.miragedemo.inference.MirageResultFilter
+import com.example.miragedemo.model.FrameCoordinateMetadata
 import com.example.miragedemo.model.MirageEngineStatus
 import com.example.miragedemo.model.MirageInferenceResult
 import com.example.miragedemo.model.MirageInputConfig
@@ -33,6 +34,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicLong
 
 enum class FeedSourceMode {
     LIVE_CAMERA,
@@ -73,6 +75,10 @@ class MirageViewModel(application: Application) : AndroidViewModel(application) 
     @Volatile
     private var isUserVisibleVolatile: Boolean = true
 
+    // Incremented on every rotation or camera lens change so in-flight pre-rotation frames never
+    // overwrite the newly oriented viewport overlays.
+    private val captureGeneration = AtomicLong(0L)
+
     // Retains a copy of the most recently analyzed live camera frame so "Freeze" works instantaneously
     @Volatile
     private var lastLiveFrameCopy: Bitmap? = null
@@ -86,6 +92,27 @@ class MirageViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         initializeEngine()
+    }
+
+    fun currentCaptureGeneration(): Long = captureGeneration.get()
+
+    /**
+     * Invoked when the display rotation or camera lens changes so stale pre-rotation frames and
+     * boxes cannot paint over the rotated camera preview.
+     */
+    fun onViewportOrientationOrCameraChanged() {
+        captureGeneration.incrementAndGet()
+        liveInferenceJob?.cancel()
+        liveInferenceJob = null
+        if (_uiState.value.feedMode == FeedSourceMode.LIVE_CAMERA) {
+            lastUnfilteredResult = null
+            _uiState.update { state ->
+                state.copy(
+                    latestResult = null,
+                    selectedObjectInstance = null
+                )
+            }
+        }
     }
 
     /**
@@ -198,9 +225,15 @@ class MirageViewModel(application: Application) : AndroidViewModel(application) 
     /**
      * Invoked by CameraX [MirageFrameAnalyzer] for each non-dropped, rate-throttled upright frame.
      */
-    fun onLiveCameraFrame(uprightBitmap: Bitmap, onComplete: () -> Unit) {
+    fun onLiveCameraFrame(
+        uprightBitmap: Bitmap,
+        frameMetadata: FrameCoordinateMetadata,
+        frameGeneration: Long,
+        onComplete: () -> Unit
+    ) {
         val stateSnapshot = _uiState.value
         if (!isUserVisibleVolatile ||
+            frameGeneration != captureGeneration.get() ||
             stateSnapshot.feedMode != FeedSourceMode.LIVE_CAMERA ||
             stateSnapshot.engineStatus !is MirageEngineStatus.Ready
         ) {
@@ -213,9 +246,16 @@ class MirageViewModel(application: Application) : AndroidViewModel(application) 
             var transferredOwnership = false
             try {
                 val activeConfig = _uiState.value.inputConfig
-                val result = engine.analyze(uprightBitmap, activeConfig)
+                val result = engine.analyze(
+                    bitmap = uprightBitmap,
+                    config = activeConfig,
+                    frameCoordinates = frameMetadata
+                )
                 result.fold(
                     onSuccess = { unfilteredResult ->
+                        if (frameGeneration != captureGeneration.get()) {
+                            return@fold
+                        }
                         // Keep latest frame snapshot for seamless "Freeze Frame" inspection
                         val previous = lastLiveFrameCopy
                         lastLiveFrameCopy = uprightBitmap
@@ -247,8 +287,10 @@ class MirageViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     },
                     onFailure = { err ->
-                        _uiState.update { current ->
-                            current.copy(lastErrorBanner = err.localizedMessage)
+                        if (frameGeneration == captureGeneration.get()) {
+                            _uiState.update { current ->
+                                current.copy(lastErrorBanner = err.localizedMessage)
+                            }
                         }
                     }
                 )
@@ -297,6 +339,10 @@ class MirageViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleCameraLens() {
+        captureGeneration.incrementAndGet()
+        liveInferenceJob?.cancel()
+        liveInferenceJob = null
+        lastUnfilteredResult = null
         _uiState.update { state ->
             val nextLens = if (state.lensFacing == CameraSelector.LENS_FACING_BACK) {
                 CameraSelector.LENS_FACING_FRONT
@@ -307,6 +353,7 @@ class MirageViewModel(application: Application) : AndroidViewModel(application) 
                 feedMode = FeedSourceMode.LIVE_CAMERA,
                 displayedStaticBitmap = null,
                 lensFacing = nextLens,
+                latestResult = null,
                 selectedObjectInstance = null
             )
         }

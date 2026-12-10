@@ -11,11 +11,14 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -48,19 +51,27 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -79,11 +90,15 @@ import com.example.miragedemo.model.MirageSection
 import com.example.miragedemo.model.MirageTaskPreset
 import com.example.miragedemo.ui.components.CameraPreviewViewport
 import com.example.miragedemo.ui.components.DetectionOverlayCanvas
+import com.example.miragedemo.ui.components.InferenceTweaksContent
 import com.example.miragedemo.ui.components.InferenceTweaksSheet
 import com.example.miragedemo.ui.permissions.CameraPermissionGate
 import com.example.miragedemo.ui.theme.ObjectColorPalette
+import com.example.miragedemo.ui.util.AdaptiveLayoutMode
 import com.example.miragedemo.ui.util.ViewportScaleMode
+import com.example.miragedemo.ui.util.computeSidePanelWidthDp
 import com.example.miragedemo.ui.util.rememberIsAppVisibleAndInteractive
+import com.example.miragedemo.ui.util.resolveAdaptiveLayoutMode
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -93,6 +108,8 @@ fun MirageScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val isAppVisible by rememberIsAppVisibleAndInteractive()
+    var sensorToViewMatrix by remember { mutableStateOf<FloatArray?>(null) }
+    var expandedPanelTab by rememberSaveable { mutableIntStateOf(0) }
 
     // Immediately pause/resume ViewModel inference jobs when app visibility or screen state changes
     LaunchedEffect(isAppVisible) {
@@ -113,11 +130,17 @@ fun MirageScreen(
         )
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
+        val layoutMode = resolveAdaptiveLayoutMode(
+            widthDp = maxWidth.value,
+            heightDp = maxHeight.value
+        )
+        val sideWidthDp = computeSidePanelWidthDp(maxWidth.value, layoutMode)
+
         CameraPermissionGate(
             hasStaticImageOverride = uiState.feedMode != FeedSourceMode.LIVE_CAMERA &&
                 uiState.displayedStaticBitmap != null,
@@ -128,82 +151,288 @@ fun MirageScreen(
             val mirrorHorizontally = !isStaticOrFrozen &&
                 uiState.lensFacing == CameraSelector.LENS_FACING_FRONT
 
-            Box(modifier = Modifier.fillMaxSize()) {
-                // 1. Live CameraX Feed or Frozen/Picked Image Viewport
-                CameraPreviewViewport(
-                    lensFacing = uiState.lensFacing,
-                    isAppVisible = isAppVisible,
-                    isLivePaused = isStaticOrFrozen,
-                    samplingIntervalMs = uiState.inputConfig.samplingIntervalMs,
-                    analysisMaxLongSide = uiState.liveAnalysisMaxLongSide,
-                    staticOrFrozenBitmap = uiState.displayedStaticBitmap,
-                    onLiveFrameReady = viewModel::onLiveCameraFrame,
-                    onCameraError = viewModel::onCameraError,
-                    modifier = Modifier.fillMaxSize()
-                )
-
-                // 2. Multi-color Object Bounding Boxes, Labels, Masks & OCR Overlay (Top-N filtered)
-                DetectionOverlayCanvas(
-                    result = uiState.latestResult,
-                    scaleMode = if (isStaticOrFrozen) {
-                        ViewportScaleMode.FIT_CENTER
-                    } else {
-                        ViewportScaleMode.FILL_CENTER
-                    },
-                    mirrorHorizontally = mirrorHorizontally,
-                    showMasks = MirageField.MASK in uiState.inputConfig.fields,
-                    showOcrBoxes = MirageSection.TEXT in uiState.inputConfig.sections,
-                    selectedObjectInstance = uiState.selectedObjectInstance,
-                    onSelectObject = { obj -> viewModel.selectObject(obj?.instanceIndex) },
-                    modifier = Modifier.fillMaxSize()
-                )
-
-                // 3. Top Status & Camera Action Bar
-                TopCameraHudBar(
-                    uiState = uiState,
-                    onSwitchCamera = viewModel::toggleCameraLens,
-                    onPickPhoto = launchPhotoPicker,
-                    onLoadDemoScene = viewModel::loadBuiltInDemoScene,
-                    onToggleRawJson = viewModel::toggleRawJsonExpanded,
-                    onRetryEngineLoad = viewModel::initializeEngine,
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .statusBarsPadding()
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                )
-
-                // 4. Bottom Insights Card + Quick Sampling/Top-N Bar + Controls
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    uiState.latestResult?.let { result ->
-                        PerceptionSummaryCard(
-                            result = result,
-                            selectedInstance = uiState.selectedObjectInstance,
-                            showRawJson = uiState.isRawJsonExpanded,
-                            onSelectObject = viewModel::selectObject
+            when (layoutMode) {
+                AdaptiveLayoutMode.COMPACT_PORTRAIT -> {
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        CameraViewportStage(
+                            uiState = uiState,
+                            isAppVisible = isAppVisible,
+                            isStaticOrFrozen = isStaticOrFrozen,
+                            mirrorHorizontally = mirrorHorizontally,
+                            sensorToViewMatrix = sensorToViewMatrix,
+                            captureGenerationProvider = viewModel::currentCaptureGeneration,
+                            onLiveFrameReady = viewModel::onLiveCameraFrame,
+                            onRotationChanged = viewModel::onViewportOrientationOrCameraChanged,
+                            onSensorToViewTransformChanged = { sensorToViewMatrix = it },
+                            onCameraError = viewModel::onCameraError,
+                            onSelectObject = { obj -> viewModel.selectObject(obj?.instanceIndex) },
+                            modifier = Modifier.fillMaxSize()
                         )
-                    }
 
-                    BottomControlDeck(
-                        uiState = uiState,
-                        onSelectPreset = viewModel::applyPreset,
-                        onAdjustTopN = viewModel::adjustTopNLimit,
-                        onCycleSamplingRate = viewModel::cycleSamplingRate,
-                        onToggleFreezeOrResume = viewModel::toggleFreezeLiveFeed,
-                        onResumeLiveCamera = viewModel::resumeLiveCamera,
-                        onOpenTweaks = { viewModel.setTweaksSheetOpen(true) }
-                    )
+                        TopCameraHudBar(
+                            uiState = uiState,
+                            onSwitchCamera = viewModel::toggleCameraLens,
+                            onPickPhoto = launchPhotoPicker,
+                            onLoadDemoScene = viewModel::loadBuiltInDemoScene,
+                            onToggleRawJson = viewModel::toggleRawJsonExpanded,
+                            onRetryEngineLoad = viewModel::initializeEngine,
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .statusBarsPadding()
+                                .displayCutoutPadding()
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .navigationBarsPadding()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            uiState.latestResult?.let { result ->
+                                PerceptionSummaryCard(
+                                    result = result,
+                                    selectedInstance = uiState.selectedObjectInstance,
+                                    showRawJson = uiState.isRawJsonExpanded,
+                                    onSelectObject = viewModel::selectObject
+                                )
+                            }
+
+                            BottomControlDeck(
+                                uiState = uiState,
+                                onSelectPreset = viewModel::applyPreset,
+                                onAdjustTopN = viewModel::adjustTopNLimit,
+                                onCycleSamplingRate = viewModel::cycleSamplingRate,
+                                onToggleFreezeOrResume = viewModel::toggleFreezeLiveFeed,
+                                onResumeLiveCamera = viewModel::resumeLiveCamera,
+                                onOpenTweaks = { viewModel.setTweaksSheetOpen(true) }
+                            )
+                        }
+                    }
+                }
+
+                AdaptiveLayoutMode.COMPACT_LANDSCAPE -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .displayCutoutPadding()
+                            .navigationBarsPadding()
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                        ) {
+                            CameraViewportStage(
+                                uiState = uiState,
+                                isAppVisible = isAppVisible,
+                                isStaticOrFrozen = isStaticOrFrozen,
+                                mirrorHorizontally = mirrorHorizontally,
+                                sensorToViewMatrix = sensorToViewMatrix,
+                                captureGenerationProvider = viewModel::currentCaptureGeneration,
+                                onLiveFrameReady = viewModel::onLiveCameraFrame,
+                                onRotationChanged = viewModel::onViewportOrientationOrCameraChanged,
+                                onSensorToViewTransformChanged = { sensorToViewMatrix = it },
+                                onCameraError = viewModel::onCameraError,
+                                onSelectObject = { obj -> viewModel.selectObject(obj?.instanceIndex) },
+                                modifier = Modifier.fillMaxSize()
+                            )
+
+                            CompactStatusBadge(
+                                uiState = uiState,
+                                onLoadDemoScene = viewModel::loadBuiltInDemoScene,
+                                onRetryEngineLoad = viewModel::initializeEngine,
+                                modifier = Modifier
+                                    .align(Alignment.TopStart)
+                                    .statusBarsPadding()
+                                    .padding(10.dp)
+                            )
+                        }
+
+                        Surface(
+                            color = MaterialTheme.colorScheme.surface,
+                            modifier = Modifier
+                                .width(sideWidthDp.dp)
+                                .fillMaxHeight()
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .statusBarsPadding()
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                SidePanelActionRow(
+                                    uiState = uiState,
+                                    onPickPhoto = launchPhotoPicker,
+                                    onSwitchCamera = viewModel::toggleCameraLens,
+                                    onToggleRawJson = viewModel::toggleRawJsonExpanded,
+                                    onRetryEngineLoad = viewModel::initializeEngine
+                                )
+
+                                TopNAndSamplingControlsRow(
+                                    config = uiState.inputConfig,
+                                    onAdjustTopN = viewModel::adjustTopNLimit,
+                                    onCycleSamplingRate = viewModel::cycleSamplingRate
+                                )
+
+                                PresetChipsRow(
+                                    activePreset = uiState.inputConfig.activePreset,
+                                    onSelectPreset = viewModel::applyPreset
+                                )
+
+                                FreezeAndTweaksButtonsRow(
+                                    uiState = uiState,
+                                    onToggleFreezeOrResume = viewModel::toggleFreezeLiveFeed,
+                                    onResumeLiveCamera = viewModel::resumeLiveCamera,
+                                    onOpenTweaks = { viewModel.setTweaksSheetOpen(true) }
+                                )
+
+                                uiState.latestResult?.let { result ->
+                                    PerceptionSummaryCard(
+                                        result = result,
+                                        selectedInstance = uiState.selectedObjectInstance,
+                                        showRawJson = uiState.isRawJsonExpanded,
+                                        onSelectObject = viewModel::selectObject
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                AdaptiveLayoutMode.EXPANDED_TWO_PANE -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .statusBarsPadding()
+                            .navigationBarsPadding()
+                            .displayCutoutPadding()
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .padding(12.dp)
+                                .clip(RoundedCornerShape(24.dp))
+                        ) {
+                            CameraViewportStage(
+                                uiState = uiState,
+                                isAppVisible = isAppVisible,
+                                isStaticOrFrozen = isStaticOrFrozen,
+                                mirrorHorizontally = mirrorHorizontally,
+                                sensorToViewMatrix = sensorToViewMatrix,
+                                captureGenerationProvider = viewModel::currentCaptureGeneration,
+                                onLiveFrameReady = viewModel::onLiveCameraFrame,
+                                onRotationChanged = viewModel::onViewportOrientationOrCameraChanged,
+                                onSensorToViewTransformChanged = { sensorToViewMatrix = it },
+                                onCameraError = viewModel::onCameraError,
+                                onSelectObject = { obj -> viewModel.selectObject(obj?.instanceIndex) },
+                                modifier = Modifier.fillMaxSize()
+                            )
+
+                            TopCameraHudBar(
+                                uiState = uiState,
+                                onSwitchCamera = viewModel::toggleCameraLens,
+                                onPickPhoto = launchPhotoPicker,
+                                onLoadDemoScene = viewModel::loadBuiltInDemoScene,
+                                onToggleRawJson = viewModel::toggleRawJsonExpanded,
+                                onRetryEngineLoad = viewModel::initializeEngine,
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .padding(12.dp)
+                            )
+                        }
+
+                        Surface(
+                            color = MaterialTheme.colorScheme.surface,
+                            shape = RoundedCornerShape(topStart = 24.dp, bottomStart = 24.dp),
+                            modifier = Modifier
+                                .width(sideWidthDp.dp)
+                                .fillMaxHeight()
+                        ) {
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                TabRow(selectedTabIndex = expandedPanelTab) {
+                                    Tab(
+                                        selected = expandedPanelTab == 0,
+                                        onClick = { expandedPanelTab = 0 },
+                                        text = { Text("Live Insights") }
+                                    )
+                                    Tab(
+                                        selected = expandedPanelTab == 1,
+                                        onClick = { expandedPanelTab = 1 },
+                                        text = { Text("Input Tweaks") }
+                                    )
+                                }
+
+                                if (expandedPanelTab == 0) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        TopNAndSamplingControlsRow(
+                                            config = uiState.inputConfig,
+                                            onAdjustTopN = viewModel::adjustTopNLimit,
+                                            onCycleSamplingRate = viewModel::cycleSamplingRate
+                                        )
+
+                                        PresetChipsRow(
+                                            activePreset = uiState.inputConfig.activePreset,
+                                            onSelectPreset = viewModel::applyPreset
+                                        )
+
+                                        FreezeAndTweaksButtonsRow(
+                                            uiState = uiState,
+                                            onToggleFreezeOrResume = viewModel::toggleFreezeLiveFeed,
+                                            onResumeLiveCamera = viewModel::resumeLiveCamera,
+                                            onOpenTweaks = { expandedPanelTab = 1 }
+                                        )
+
+                                        HorizontalDivider()
+
+                                        val result = uiState.latestResult
+                                        if (result != null) {
+                                            PerceptionSummaryCard(
+                                                result = result,
+                                                selectedInstance = uiState.selectedObjectInstance,
+                                                showRawJson = uiState.isRawJsonExpanded,
+                                                onSelectObject = viewModel::selectObject
+                                            )
+                                        } else {
+                                            Text(
+                                                text = "Waiting for Mirage inference results...",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    InferenceTweaksContent(
+                                        config = uiState.inputConfig,
+                                        onConfigChange = viewModel::updateInputConfig,
+                                        onApplyPreset = viewModel::applyPreset,
+                                        onResetDefaults = viewModel::resetInputConfig,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(16.dp),
+                                        includeHeader = false
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        if (uiState.isTweaksSheetOpen) {
+        if (uiState.isTweaksSheetOpen && layoutMode != AdaptiveLayoutMode.EXPANDED_TWO_PANE) {
             InferenceTweaksSheet(
                 config = uiState.inputConfig,
                 onConfigChange = viewModel::updateInputConfig,
@@ -211,6 +440,219 @@ fun MirageScreen(
                 onResetDefaults = viewModel::resetInputConfig,
                 onDismiss = { viewModel.setTweaksSheetOpen(false) }
             )
+        }
+    }
+}
+
+/**
+ * Shared viewport + overlay container keeping [CameraPreviewViewport] and [DetectionOverlayCanvas]
+ * as exact-size siblings inside a clipped [Box] across every adaptive screen configuration.
+ */
+@Composable
+private fun CameraViewportStage(
+    uiState: MirageUiState,
+    isAppVisible: Boolean,
+    isStaticOrFrozen: Boolean,
+    mirrorHorizontally: Boolean,
+    sensorToViewMatrix: FloatArray?,
+    captureGenerationProvider: () -> Long,
+    onLiveFrameReady: (
+        android.graphics.Bitmap,
+        com.example.miragedemo.model.FrameCoordinateMetadata,
+        Long,
+        () -> Unit
+    ) -> Unit,
+    onRotationChanged: () -> Unit,
+    onSensorToViewTransformChanged: (FloatArray?) -> Unit,
+    onCameraError: (String) -> Unit,
+    onSelectObject: (MirageObject?) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(modifier = modifier.clipToBounds()) {
+        CameraPreviewViewport(
+            lensFacing = uiState.lensFacing,
+            isAppVisible = isAppVisible,
+            isLivePaused = isStaticOrFrozen,
+            samplingIntervalMs = uiState.inputConfig.samplingIntervalMs,
+            analysisMaxLongSide = uiState.liveAnalysisMaxLongSide,
+            captureGenerationProvider = captureGenerationProvider,
+            staticOrFrozenBitmap = uiState.displayedStaticBitmap,
+            onLiveFrameReady = onLiveFrameReady,
+            onRotationChanged = onRotationChanged,
+            onSensorToViewTransformChanged = onSensorToViewTransformChanged,
+            onCameraError = onCameraError,
+            modifier = Modifier.fillMaxSize()
+        )
+
+        DetectionOverlayCanvas(
+            result = uiState.latestResult,
+            isLiveCamera = !isStaticOrFrozen,
+            sensorToViewMatrix = sensorToViewMatrix,
+            scaleMode = if (isStaticOrFrozen) {
+                ViewportScaleMode.FIT_CENTER
+            } else {
+                ViewportScaleMode.FILL_CENTER
+            },
+            mirrorHorizontally = mirrorHorizontally,
+            showMasks = MirageField.MASK in uiState.inputConfig.fields,
+            showOcrBoxes = MirageSection.TEXT in uiState.inputConfig.sections,
+            selectedObjectInstance = uiState.selectedObjectInstance,
+            onSelectObject = onSelectObject,
+            modifier = Modifier.fillMaxSize()
+        )
+    }
+}
+
+@Composable
+private fun CompactStatusBadge(
+    uiState: MirageUiState,
+    onLoadDemoScene: () -> Unit,
+    onRetryEngineLoad: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Surface(
+            color = Color(0xCC0D151E),
+            shape = RoundedCornerShape(14.dp)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                val dotColor = when {
+                    !uiState.isAppVisible -> Color(0xFF94A3B8)
+                    uiState.engineStatus is MirageEngineStatus.Ready -> Color(0xFF34D399)
+                    uiState.engineStatus is MirageEngineStatus.Error -> Color(0xFFFF6B6B)
+                    else -> Color(0xFFFBBF24)
+                }
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .background(dotColor, CircleShape)
+                )
+                val result = uiState.latestResult
+                Text(
+                    text = when {
+                        !uiState.isAppVisible -> "Paused"
+                        uiState.engineStatus is MirageEngineStatus.Error -> "Engine Error"
+                        uiState.engineStatus !is MirageEngineStatus.Ready -> "Loading Mirage..."
+                        result != null -> "${result.latencyMs} ms · ${result.objects.size + result.textLines.size}/${result.totalRecognizedCount}"
+                        else -> "Mirage Ready"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
+                if (uiState.engineStatus is MirageEngineStatus.Error) {
+                    IconButton(
+                        onClick = onRetryEngineLoad,
+                        modifier = Modifier.size(22.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Refresh,
+                            contentDescription = "Retry",
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        uiState.lastErrorBanner?.let { banner ->
+            Surface(
+                color = Color(0xD9451212),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = banner,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFFFFD7D7),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.width(180.dp)
+                    )
+                    AssistChip(
+                        onClick = onLoadDemoScene,
+                        label = { Text("Demo Scene", fontSize = 11.sp) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SidePanelActionRow(
+    uiState: MirageUiState,
+    onPickPhoto: () -> Unit,
+    onSwitchCamera: () -> Unit,
+    onToggleRawJson: () -> Unit,
+    onRetryEngineLoad: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = "Mirage (22 MB)",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (uiState.engineStatus is MirageEngineStatus.Error) {
+                FilledTonalIconButton(
+                    onClick = onRetryEngineLoad,
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Refresh,
+                        contentDescription = "Retry loading Mirage",
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            FilledTonalIconButton(
+                onClick = onPickPhoto,
+                modifier = Modifier.size(34.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.PhotoLibrary,
+                    contentDescription = "Pick photo for inference",
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            FilledTonalIconButton(
+                onClick = onSwitchCamera,
+                modifier = Modifier.size(34.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Cameraswitch,
+                    contentDescription = "Switch front/back camera",
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            FilledTonalIconButton(
+                onClick = onToggleRawJson,
+                modifier = Modifier.size(34.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Code,
+                    contentDescription = "Toggle raw Mirage JSON",
+                    modifier = Modifier.size(18.dp)
+                )
+            }
         }
     }
 }
@@ -648,155 +1090,196 @@ private fun BottomControlDeck(
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Quick inline controls for Top-N Confidence Limit & Sampling Rate
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
+            TopNAndSamplingControlsRow(
+                config = uiState.inputConfig,
+                onAdjustTopN = onAdjustTopN,
+                onCycleSamplingRate = onCycleSamplingRate
+            )
+
+            PresetChipsRow(
+                activePreset = uiState.inputConfig.activePreset,
+                onSelectPreset = onSelectPreset
+            )
+
+            FreezeAndTweaksButtonsRow(
+                uiState = uiState,
+                onToggleFreezeOrResume = onToggleFreezeOrResume,
+                onResumeLiveCamera = onResumeLiveCamera,
+                onOpenTweaks = onOpenTweaks
+            )
+        }
+    }
+}
+
+@Composable
+private fun TopNAndSamplingControlsRow(
+    config: MirageInputConfig,
+    onAdjustTopN: (Int) -> Unit,
+    onCycleSamplingRate: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        // Top-N Confidence Stepper Pill
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0xFF172432))
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            IconButton(
+                onClick = { onAdjustTopN(-1) },
+                enabled = config.topNConfidenceLimit > MirageInputConfig.MIN_TOP_N,
+                modifier = Modifier.size(32.dp)
             ) {
-                // Top-N Confidence Stepper Pill
-                Row(
+                Icon(
+                    imageVector = Icons.Outlined.Remove,
+                    contentDescription = "Decrease max recognized items",
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+            Text(
+                text = "Top ${config.topNConfidenceLimit} Conf",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White,
+                maxLines = 1
+            )
+            IconButton(
+                onClick = { onAdjustTopN(1) },
+                enabled = config.topNConfidenceLimit < MirageInputConfig.MAX_TOP_N,
+                modifier = Modifier.size(32.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Add,
+                    contentDescription = "Increase max recognized items",
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+
+        // 1-Tap Sampling Rate Cycle Pill
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color(0xFF172432))
+                .clickable(onClick = onCycleSamplingRate)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Speed,
+                contentDescription = "Cycle sampling rate",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(16.dp)
+            )
+            Text(
+                text = "Rate: ${config.samplingShortLabel}",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = Color.White,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun PresetChipsRow(
+    activePreset: MirageTaskPreset,
+    onSelectPreset: (MirageTaskPreset) -> Unit
+) {
+    Row(
+        modifier = Modifier.horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        MirageTaskPreset.entries
+            .filter { it != MirageTaskPreset.CUSTOM }
+            .forEach { preset ->
+                FilterChip(
+                    selected = activePreset == preset,
+                    onClick = { onSelectPreset(preset) },
+                    label = { Text(preset.displayLabel, fontSize = 12.sp) }
+                )
+            }
+    }
+}
+
+@Composable
+private fun FreezeAndTweaksButtonsRow(
+    uiState: MirageUiState,
+    onToggleFreezeOrResume: () -> Unit,
+    onResumeLiveCamera: () -> Unit,
+    onOpenTweaks: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (uiState.feedMode == FeedSourceMode.STATIC_IMAGE) {
+            FilledTonalButton(
+                onClick = onResumeLiveCamera,
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Videocam,
+                    contentDescription = null,
                     modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Color(0xFF172432))
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    IconButton(
-                        onClick = { onAdjustTopN(-1) },
-                        enabled = uiState.inputConfig.topNConfidenceLimit > MirageInputConfig.MIN_TOP_N,
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Remove,
-                            contentDescription = "Decrease max recognized items",
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                    Text(
-                        text = "Top ${uiState.inputConfig.topNConfidenceLimit} Conf",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                        maxLines = 1
-                    )
-                    IconButton(
-                        onClick = { onAdjustTopN(1) },
-                        enabled = uiState.inputConfig.topNConfidenceLimit < MirageInputConfig.MAX_TOP_N,
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Add,
-                            contentDescription = "Increase max recognized items",
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                }
-
-                // 1-Tap Sampling Rate Cycle Pill
-                Row(
+                        .size(18.dp)
+                        .padding(end = 4.dp)
+                )
+                Text("Live Camera", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        } else {
+            val isFrozen = uiState.feedMode == FeedSourceMode.FROZEN_FRAME
+            FilledTonalButton(
+                onClick = onToggleFreezeOrResume,
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(
+                    imageVector = if (isFrozen) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
+                    contentDescription = null,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Color(0xFF172432))
-                        .clickable(onClick = onCycleSamplingRate)
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Speed,
-                        contentDescription = "Cycle sampling rate",
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Text(
-                        text = "Rate: ${uiState.inputConfig.samplingShortLabel}",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.White,
-                        maxLines = 1
-                    )
-                }
+                        .size(18.dp)
+                        .padding(end = 4.dp)
+                )
+                Text(
+                    if (isFrozen) "Resume Live" else "Freeze Frame",
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
+        }
 
-            // Quick 1-tap input override presets
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                MirageTaskPreset.entries
-                    .filter { it != MirageTaskPreset.CUSTOM }
-                    .forEach { preset ->
-                        FilterChip(
-                            selected = uiState.inputConfig.activePreset == preset,
-                            onClick = { onSelectPreset(preset) },
-                            label = { Text(preset.displayLabel, fontSize = 12.sp) }
-                        )
-                    }
+        Button(
+            onClick = onOpenTweaks,
+            modifier = Modifier.weight(1.15f)
+        ) {
+            if (uiState.isReanalyzingStatic) {
+                CircularProgressIndicator(
+                    modifier = Modifier
+                        .size(16.dp)
+                        .padding(end = 6.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Outlined.Tune,
+                    contentDescription = null,
+                    modifier = Modifier
+                        .size(18.dp)
+                        .padding(end = 4.dp)
+                )
             }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (uiState.feedMode == FeedSourceMode.STATIC_IMAGE) {
-                    FilledTonalButton(
-                        onClick = onResumeLiveCamera,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Videocam,
-                            contentDescription = null,
-                            modifier = Modifier
-                                .size(18.dp)
-                                .padding(end = 4.dp)
-                        )
-                        Text("Live Camera")
-                    }
-                } else {
-                    val isFrozen = uiState.feedMode == FeedSourceMode.FROZEN_FRAME
-                    FilledTonalButton(
-                        onClick = onToggleFreezeOrResume,
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(
-                            imageVector = if (isFrozen) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
-                            contentDescription = null,
-                            modifier = Modifier
-                                .size(18.dp)
-                                .padding(end = 4.dp)
-                        )
-                        Text(if (isFrozen) "Resume Live" else "Freeze Frame")
-                    }
-                }
-
-                Button(
-                    onClick = onOpenTweaks,
-                    modifier = Modifier.weight(1.25f)
-                ) {
-                    if (uiState.isReanalyzingStatic) {
-                        CircularProgressIndicator(
-                            modifier = Modifier
-                                .size(16.dp)
-                                .padding(end = 6.dp),
-                            strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimary
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Outlined.Tune,
-                            contentDescription = null,
-                            modifier = Modifier
-                                .size(18.dp)
-                                .padding(end = 4.dp)
-                        )
-                    }
-                    Text("Settings & Tweaks")
-                }
-            }
+            Text("Tweaks", maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }

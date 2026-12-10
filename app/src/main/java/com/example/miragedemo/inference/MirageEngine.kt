@@ -3,6 +3,7 @@ package com.example.miragedemo.inference
 import android.graphics.Bitmap
 import android.os.Build
 import android.os.SystemClock
+import com.example.miragedemo.model.FrameCoordinateMetadata
 import com.example.miragedemo.model.MirageDecisionPreset
 import com.example.miragedemo.model.MirageField
 import com.example.miragedemo.model.MirageInferenceResult
@@ -29,7 +30,11 @@ interface MirageEngine {
 
     suspend fun initialize(weightsFile: File, cpuThreads: Int = 0): Result<Unit>
     suspend fun updateThreads(cpuThreads: Int)
-    suspend fun analyze(bitmap: Bitmap, config: MirageInputConfig): Result<MirageInferenceResult>
+    suspend fun analyze(
+        bitmap: Bitmap,
+        config: MirageInputConfig,
+        frameCoordinates: FrameCoordinateMetadata? = null
+    ): Result<MirageInferenceResult>
 }
 
 /**
@@ -64,7 +69,8 @@ class NativeMirageEngine(
 
     override suspend fun analyze(
         bitmap: Bitmap,
-        config: MirageInputConfig
+        config: MirageInputConfig,
+        frameCoordinates: FrameCoordinateMetadata?
     ): Result<MirageInferenceResult> = withContext(inferenceDispatcher) {
         runCatching {
             if (config.cpuThreads != appliedThreads) {
@@ -107,7 +113,7 @@ class NativeMirageEngine(
                 frameHeight = bitmap.height,
                 latencyMs = elapsedMs,
                 isSimulatedFallback = false
-            )
+            ).copy(frameCoordinates = frameCoordinates)
         }
     }
 }
@@ -134,7 +140,8 @@ class SimulatedFallbackMirageEngine : MirageEngine {
 
     override suspend fun analyze(
         bitmap: Bitmap,
-        config: MirageInputConfig
+        config: MirageInputConfig,
+        frameCoordinates: FrameCoordinateMetadata?
     ): Result<MirageInferenceResult> = withContext(Dispatchers.Default) {
         val startMs = SystemClock.elapsedRealtime()
 

@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -48,6 +49,8 @@ import kotlin.math.roundToInt
 @Composable
 fun DetectionOverlayCanvas(
     result: MirageInferenceResult?,
+    isLiveCamera: Boolean,
+    sensorToViewMatrix: FloatArray?,
     scaleMode: ViewportScaleMode,
     mirrorHorizontally: Boolean,
     showMasks: Boolean,
@@ -65,12 +68,14 @@ fun DetectionOverlayCanvas(
     Canvas(
         modifier = modifier
             .fillMaxSize()
-            .pointerInput(result, scaleMode, mirrorHorizontally) {
+            .clipToBounds()
+            .pointerInput(result, isLiveCamera, sensorToViewMatrix, scaleMode, mirrorHorizontally) {
                 detectTapGestures { tapOffset ->
                     val current = result ?: return@detectTapGestures
-                    val transform = CoordinateMapper.computeTransform(
-                        sourceWidth = current.frameWidth,
-                        sourceHeight = current.frameHeight,
+                    val projection = buildProjection(
+                        result = current,
+                        isLiveCamera = isLiveCamera,
+                        sensorToViewMatrix = sensorToViewMatrix,
                         viewportWidth = size.width.toFloat(),
                         viewportHeight = size.height.toFloat(),
                         scaleMode = scaleMode,
@@ -80,7 +85,7 @@ fun DetectionOverlayCanvas(
                     val hit = current.objects
                         .mapNotNull { obj ->
                             val box = obj.bbox ?: return@mapNotNull null
-                            val rect = CoordinateMapper.mapBox(box, transform)
+                            val rect = CoordinateMapper.mapBox(box, projection)
                             if (rect.inflate(12f).contains(tapOffset)) {
                                 obj to (rect.width * rect.height)
                             } else {
@@ -101,9 +106,10 @@ fun DetectionOverlayCanvas(
         val current = result ?: return@Canvas
         if (size.width <= 1f || size.height <= 1f) return@Canvas
 
-        val transform = CoordinateMapper.computeTransform(
-            sourceWidth = current.frameWidth,
-            sourceHeight = current.frameHeight,
+        val projection = buildProjection(
+            result = current,
+            isLiveCamera = isLiveCamera,
+            sensorToViewMatrix = sensorToViewMatrix,
             viewportWidth = size.width,
             viewportHeight = size.height,
             scaleMode = scaleMode,
@@ -118,10 +124,10 @@ fun DetectionOverlayCanvas(
                 for (ring in obj.polygonRings) {
                     if (ring.size < 3) continue
                     val path = Path().apply {
-                        val firstPt = CoordinateMapper.mapPoint(ring[0], transform)
+                        val firstPt = CoordinateMapper.mapPoint(ring[0], projection)
                         moveTo(firstPt.x, firstPt.y)
                         for (i in 1 until ring.size) {
-                            val pt = CoordinateMapper.mapPoint(ring[i], transform)
+                            val pt = CoordinateMapper.mapPoint(ring[i], projection)
                             lineTo(pt.x, pt.y)
                         }
                         close()
@@ -142,7 +148,7 @@ fun DetectionOverlayCanvas(
             val isSelected = obj.instanceIndex == selectedObjectInstance
 
             obj.bbox?.let { normBox ->
-                val rect = CoordinateMapper.mapBox(normBox, transform)
+                val rect = CoordinateMapper.mapBox(normBox, projection)
                 drawObjectBoundingBox(
                     rect = rect,
                     style = style,
@@ -159,7 +165,7 @@ fun DetectionOverlayCanvas(
 
             // Optional center point marker when `point` field is active
             obj.point?.let { normPt ->
-                val pt = CoordinateMapper.mapPoint(normPt, transform)
+                val pt = CoordinateMapper.mapPoint(normPt, projection)
                 drawCircle(
                     color = Color.Black.copy(alpha = 0.6f),
                     radius = 6.dp.toPx(),
@@ -178,7 +184,7 @@ fun DetectionOverlayCanvas(
             val dashEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f)
             for (line in current.textLines) {
                 val box = line.bbox ?: continue
-                val rect = CoordinateMapper.mapBox(box, transform)
+                val rect = CoordinateMapper.mapBox(box, projection)
 
                 drawRoundRect(
                     color = ObjectColorPalette.ocrTextHighlightColor,
@@ -202,6 +208,39 @@ fun DetectionOverlayCanvas(
                 )
             }
         }
+    }
+}
+
+private fun buildProjection(
+    result: MirageInferenceResult,
+    isLiveCamera: Boolean,
+    sensorToViewMatrix: FloatArray?,
+    viewportWidth: Float,
+    viewportHeight: Float,
+    scaleMode: ViewportScaleMode,
+    mirrorHorizontally: Boolean
+): CoordinateMapper.OverlayProjection {
+    return if (isLiveCamera) {
+        CoordinateMapper.computeLiveCameraProjection(
+            frameMetadata = result.frameCoordinates,
+            sensorToViewValues = sensorToViewMatrix,
+            sourceWidth = result.frameWidth,
+            sourceHeight = result.frameHeight,
+            viewportWidth = viewportWidth,
+            viewportHeight = viewportHeight,
+            mirrorHorizontally = mirrorHorizontally
+        )
+    } else {
+        CoordinateMapper.OverlayProjection.ViewportFallback(
+            CoordinateMapper.computeTransform(
+                sourceWidth = result.frameWidth,
+                sourceHeight = result.frameHeight,
+                viewportWidth = viewportWidth,
+                viewportHeight = viewportHeight,
+                scaleMode = scaleMode,
+                mirrorHorizontally = false
+            )
+        )
     }
 }
 

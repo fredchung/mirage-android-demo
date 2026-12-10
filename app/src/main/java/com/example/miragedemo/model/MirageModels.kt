@@ -91,6 +91,54 @@ data class MirageFormFieldResult(
 )
 
 /**
+ * CameraX frame geometry captured alongside an analyzed live frame so Mirage's normalized
+ * `[0..1000]` upright coordinates can be projected accurately into `PreviewView` coordinates
+ * across any sensor orientation, display rotation, `cropRect`, and front-camera mirroring.
+ */
+data class FrameCoordinateMetadata(
+    val cropLeft: Int,
+    val cropTop: Int,
+    val cropWidth: Int,
+    val cropHeight: Int,
+    val rotationDegrees: Int,
+    val displayRotation: Int,
+    val sensorToBufferValues: FloatArray? = null,
+    val isFrontCamera: Boolean = false
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (javaClass != other?.javaClass) return false
+        other as FrameCoordinateMetadata
+        if (cropLeft != other.cropLeft) return false
+        if (cropTop != other.cropTop) return false
+        if (cropWidth != other.cropWidth) return false
+        if (cropHeight != other.cropHeight) return false
+        if (rotationDegrees != other.rotationDegrees) return false
+        if (displayRotation != other.displayRotation) return false
+        if (isFrontCamera != other.isFrontCamera) return false
+        if (sensorToBufferValues != null) {
+            if (other.sensorToBufferValues == null) return false
+            if (!sensorToBufferValues.contentEquals(other.sensorToBufferValues)) return false
+        } else if (other.sensorToBufferValues != null) {
+            return false
+        }
+        return true
+    }
+
+    override fun hashCode(): Int {
+        var result = cropLeft
+        result = 31 * result + cropTop
+        result = 31 * result + cropWidth
+        result = 31 * result + cropHeight
+        result = 31 * result + rotationDegrees
+        result = 31 * result + displayRotation
+        result = 31 * result + (sensorToBufferValues?.contentHashCode() ?: 0)
+        result = 31 * result + isFrontCamera.hashCode()
+        return result
+    }
+}
+
+/**
  * Unified structured output from a Mirage perception + optional decision pass.
  */
 data class MirageInferenceResult(
@@ -107,7 +155,8 @@ data class MirageInferenceResult(
     val frameHeight: Int = 0,
     val latencyMs: Long = 0L,
     val isSimulatedFallback: Boolean = false,
-    val totalRecognizedCount: Int = objects.size + textLines.size
+    val totalRecognizedCount: Int = objects.size + textLines.size,
+    val frameCoordinates: FrameCoordinateMetadata? = null
 )
 
 /**
